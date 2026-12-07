@@ -9,27 +9,68 @@ Dokument przedstawia wyłącznie zaimplementowany wycinek systemu.
 Historia 3 (FR-01) umożliwia uprawnionemu użytkownikowi zakończenie zlecenia. Nie
 dotyczy obsługi zgłoszeń FR-03. Zlecenie ma niezależne `transportStatus` w odpowiedzi
 aplikacji oraz `status` w PostgreSQL (`in_progress` / `completed`), czas `completed_at`
-i opcjonalne `completed_by`. Żądanie `PATCH /api/orders/:id/complete` wymaga
-potwierdzenia w UI i serwerowej autoryzacji. PostgreSQL zmienia stan atomowo przez
-warunkowy UPDATE; restart nie usuwa zapisu. Demo zachowuje zmiany do restartu procesu.
-Bez logowania autoryzacja demonstracyjna jest lokalna; w trybie PostgreSQL wymaga
-jawnego włączenia i działa tylko na loopback.
+i `completed_by`. Żądanie `PATCH /api/orders/:id/complete` wymaga potwierdzenia w UI,
+serwerowej roli `dispatcher` i tego samego originu. W trybie PostgreSQL lokalny
+dyspozytor demonstracyjny jest jawnie włączany przez `DEMO_COMPLETION_AUTH=true` i
+działa tylko na loopback; aplikacja nie udaje logowania ani nie nadaje roli admina.
+Pozostałe wdrożenia muszą podać zaufany `authorizeCompletion`. Warunkowy UPDATE i
+wpis `order_status_history` są jedną atomową instrukcją PostgreSQL; zapisują aktora i
+czas. Zlecenie zachowuje przypisanie pojazdu oraz geometrię. Dostępność pojazdu wynika
+z braku przypisanego zlecenia `in_progress`, więc zakończenie zwalnia go bez kasowania
+historii. Zapisana trasa zakończonego zlecenia pozostaje dostępna przez widok
+historyczny w tej samej mapie Leaflet. Demo zachowuje zmiany do restartu procesu.
 
-Monitorowanie floty FR-01 jest osobnym widokiem w tej samej aplikacji. `GET
-/api/vehicles` pobiera z PostgreSQL aktywne pojazdy, najnowszą lokalizację, geometrię
-trasy oraz status i dane ETA powiązanego zlecenia. Pojazdy, trasy i lokalizacje są
-przechowywane w `vehicles`, `vehicle_routes` i `vehicle_locations`. Dane demonstracyjne
-pochodzą z migracji SQL; tryb demo bez PostgreSQL nie zastępuje ich tablicą w UI.
-Mapa korzysta z Maps JavaScript API `AdvancedMarkerElement` i `PinElement`; listę
-znaczników aktualizuje bez ponownego tworzenia mapy. Hover podświetla trasę, wybór
-pojazdu pokazuje szczegóły i powiększa mapę, a „Wszystkie pojazdy” przywraca pełny
-widok. Geometria z bazy jest uproszczona i nie jest opisywana jako dokładna droga.
-Klucz przeglądarkowy `GOOGLE_MAPS_API_KEY` ma ograniczenie referrera/API, a Advanced
-Markers używają `GOOGLE_MAPS_MAP_ID` (domyślnie testowego `DEMO_MAP_ID`).
-Opcjonalne Routes API jest wywoływane wyłącznie po kliknięciu i potwierdzeniu
-potencjalnej opłaty; osobny `GOOGLE_ROUTES_API_KEY` pozostaje po stronie serwera.
-Pomiar starszy niż 30 sekund jest oznaczany jako nieaktualny. Brak sprzętowego GPS
-i automatycznego strumienia pomiarów jest jawny.
+Monitoring tras i floty jest jedną zakładką w serwowanej stronie `public/index.html`.
+`GET /api/vehicles` pobiera z PostgreSQL aktywne pojazdy, najnowszą lokalizację,
+geometrię trasy oraz status i dane ETA powiązanego zlecenia. Stare tabele są zachowane,
+a migracja 005 kopiuje je do tabel ERD: `company`, `app_user`, `client`, `driver`,
+`vehicle`, `"order"`, `order_status_history`, `route`, `gps_location`, `report`,
+`cost`, `raw_cost_data` i `external_system`.
+
+Mapa używa lokalnego Leaflet 1.9.4 z warstwą MapLibre GL Leaflet i kafelkami
+wektorowymi OpenFreeMap; Leaflet nadal obsługuje markery, polilinie, interakcje
+i dopasowanie widoku. Wybór z tabeli aktywnych zleceń lub znacznika otwiera panel
+szczegółów i wyróżnia zapisaną geometrię; pozostałe geometrie aktywnych zleceń są
+przygaszone. Znaczniki aktywnej mapy wymagają dokładnie jednego zlecenia
+`in_progress` i geometrii aktywnej trasy powiązanej z tym samym wewnętrznym
+`order_id`. Marker przechowuje wewnętrzny `vehicle_id`, a jego symulowana pozycja
+pochodzi z pierwszego punktu zapisanej geometrii ORS aktywnej trasy. Popup i panel
+szczegółów oznaczają ją jako „Pozycja symulowana – początek trasy”. Monitoring nie
+odczytuje historycznych lokalizacji GPS do ustalania pozycji i nie modyfikuje
+rekordów `gps_location`. Pojazdy bez zlecenia, zakończone lub bez geometrii mogą
+pozostać w danych/liczniku floty, ale nie dostają znacznika aktywnej trasy; dla
+aktywnego zlecenia bez geometrii interfejs pokazuje informację o braku trasy.
+Projekt nie wywołuje routingu przy odświeżaniu monitoringu ani nie rysuje prostej
+linii w miejsce brakującej geometrii.
+
+Zakładka „Zlecenia” jest osobnym widokiem zarządzania transportami.
+`GET /api/orders` zwraca rekordy ERD `"order"` wraz z dostępnymi powiązaniami klienta,
+kierowcy, pojazdu i aktywnej trasy; `GET /api/orders/:id` dodaje historię
+`order_status_history`. Brakujące adresy lub powiązania pozostają `null` i są
+prezentowane jako brak danych. Tworzenie używa `GET /api/orders/options`,
+`POST /api/routes/geocode`, `POST /api/routes/new-orders/preview` i `POST /api/orders`.
+Endpoint opcji zwraca wszystkie pojazdy ze stanem dostępności; zajęte i nieaktywne
+pozostają widoczne, ale nie można ich wybrać. Backend ponownie sprawdza przypisanie
+pod blokadą wiersza pojazdu. Geokoder priorytetyzuje Polskę przez Pelias `focus.point`,
+bez ograniczania wyników do tego kraju, i udostępnia miejscowość, region oraz kraj.
+Podgląd nie tworzy wierszy tymczasowych; jednorazowy token wiąże trasę z pojazdem i punktami,
+a transakcja zapisuje zlecenie, początkową historię i geometrię. Numer `TR-...`
+generuje backend pod blokadą transakcyjną. Ponieważ ERD dopuszcza tylko
+`in_progress`/`completed`, nowe zlecenie rozpoczyna w `in_progress`; uwagi trafiają
+do opisu historii statusu. Endpointy wymagają `DATA_SOURCE=postgres`; tryb
+demonstracyjny nie podstawia przykładowych zleceń.
+
+Wyznaczanie rzeczywistej trasy jest osobną, lokalną operacją backendu. `GET
+/api/routes/orders/:id/locations` zwraca adresy i zapisaną geometrię do weryfikacji,
+`POST /api/routes/geocode` zwraca kandydatów geokodera, a
+`POST /api/routes/orders/:id/preview` wymaga jawnego potwierdzenia współrzędnych.
+`POST /api/routes/previews/:token/confirm` jest osobnym zapisem, który atomowo
+dezaktywuje poprzednią aktywną trasę i dodaje nowy wiersz `route`. OpenRouteService
+jest wywoływany tylko dla geokodowania/preview na żądanie; zwykłe odczyty nadal
+korzystają wyłącznie z geometrii PostgreSQL. Klucz `ORS_API_KEY` pozostaje w backendzie.
+Wymagane przez API fizyczne wymiary ciężarówki nie są w ERD, więc nie są zgadywane;
+można je podać w parametrach routingu. Zapis zachowuje dotychczasową tablicę
+JSONB `{lat,lng}` i schemat ERD.
 
 Aktualizacja FR-02: ADR-007 rozszerza historię o decyzje i ręczną zmianę ETA. Próg 5 minut
 jest regułą serwera, bez ustawienia w przeglądarce. PATCH /api/orders/:id przyjmuje
@@ -55,7 +96,7 @@ component "Serwer HTTP" as API
 component "Ocena ryzyka" as Risk
 component "Adapter zleceń" as Adapter
 component "Adapter floty" as Fleet
-component "Google Maps JS" as Maps
+component "Leaflet JS" as Maps
 database "PostgreSQL" as DB
 component "Dane demonstracyjne" as Demo
 Dyspozytor --> UI
@@ -67,7 +108,7 @@ Adapter --> Demo : tryb demo
 UI --> API : GET /api/vehicles
 API --> Fleet : listVehicles
 Fleet --> DB : SELECT pozycje, trasy, zlecenia
-UI --> Maps : Advanced Markers i trasy
+UI --> Maps : Markery, popupy i polilinie
 @enduml
 ```
 
@@ -104,7 +145,7 @@ participant "Przeglądarka" as UI
 participant "Serwer HTTP" as API
 participant "Adapter floty" as Fleet
 database PostgreSQL as DB
-participant "Google Maps JS" as Maps
+participant "Leaflet JS" as Maps
 Dyspozytor -> UI : wybiera Monitoring floty
 UI -> API : GET /api/vehicles
 API -> Fleet : list()
@@ -207,7 +248,7 @@ flowchart LR
     F1 -->|wiek GPS i ocena ETA FR-02| F2((5. Ocena i prezentacja floty))
     F2 -->|pozycja, status, trasa, świeżość| U
     U -->|wybór pojazdu| F3((6. Mapa i polilinia))
-    F3 -->|Google Maps JavaScript API| U
+    F3 -->|Leaflet, MapLibre GL Leaflet i OpenFreeMap| U
 ```
 
 ## Zakończenie zlecenia: przebieg i współbieżność
@@ -243,11 +284,12 @@ i zwraca konflikt, nie nadpisując pierwotnego czasu.
 
 Lokalna przeglądarka komunikuje się z jednym procesem Node.js na 127.0.0.1:3000.
 W trybie demo proces korzysta z pamięci dla alertów i zakończenia; widok floty wymaga
-trybu postgres i istniejącego poola `pg`. Przeglądarka pobiera Maps JavaScript API
-bezpośrednio od Google z ograniczonym kluczem klienta; ewentualne wyznaczanie drogowe
-używa oddzielnego klucza serwerowego i ręcznie uruchamianego endpointu. Nie
-skonfigurowano środowiska produkcyjnego, reverse proxy, TLS, klucza Google ani
-fizycznego dostawcy GPS/ETA.
+trybu postgres i istniejącego poola `pg`. Leaflet i MapLibre są serwowane lokalnie,
+a wektorowa mapa OpenFreeMap nie wymaga klucza API. Atrybucja wskazuje OpenFreeMap,
+OpenMapTiles, OpenStreetMap i OpenRouteService / HeiGIT. Routing wymaga skonfigurowania
+klucza `ORS_API_KEY` w lokalnym `.env`; testy jednostkowe używają atrap API.
+Nie skonfigurowano środowiska produkcyjnego, reverse proxy, TLS ani fizycznego
+dostawcy GPS/ETA.
 
 
 ## Aktualizacja procesu: decyzja lub zmiana czasu

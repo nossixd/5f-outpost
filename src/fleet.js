@@ -1,8 +1,5 @@
 const { evaluateDelay } = require('./delays');
 
-const STALE_AFTER_MS = 30_000;
-const ROUTES_API_URL = 'https://routes.googleapis.com/directions/v2:computeRoutes';
-
 function isoDate(value) {
   if (value === null || value === undefined) return null;
   const date = value instanceof Date ? value : new Date(value);
@@ -17,59 +14,25 @@ function coordinate(value, minimum, maximum, name) {
   return number;
 }
 
-function decodePolyline(encoded) {
-  if (typeof encoded !== 'string' || encoded.length === 0) {
-    throw new Error('Google Routes API nie zwróciło poprawnej geometrii trasy.');
-  }
-  const coordinates = [];
-  let index = 0;
-  let latitude = 0;
-  let longitude = 0;
-  function readDelta() {
-    let result = 0;
-    let shift = 0;
-    let byte;
-    do {
-      if (index >= encoded.length || shift > 30) {
-        throw new Error('Google Routes API zwróciło nieprawidłową geometrię trasy.');
-      }
-      byte = encoded.charCodeAt(index++) - 63;
-      if (byte < 0 || byte > 63) throw new Error('Google Routes API zwróciło nieprawidłową geometrię trasy.');
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20);
-    return result & 1 ? ~(result >> 1) : result >> 1;
-  }
-  while (index < encoded.length) {
-    latitude += readDelta();
-    longitude += readDelta();
-    coordinates.push({ lat: latitude / 100_000, lng: longitude / 100_000 });
-    if (coordinates.length > 10_000) throw new Error('Geometria trasy Google jest zbyt długa.');
-  }
-  return coordinates;
-}
-
-function mapFleetRow(row, nowMs) {
-  const updatedAt = isoDate(row.location_updated_at);
-  const updatedAtMs = updatedAt ? Date.parse(updatedAt) : NaN;
-  const ageMs = Number.isFinite(updatedAtMs) ? Math.max(0, nowMs - updatedAtMs) : null;
-  const coordinates = row.route_coordinates;
-  if (!Array.isArray(coordinates) || coordinates.length < 2) {
-    throw new Error(`Nieprawidłowa geometria trasy pojazdu ${row.vehicle_id}.`);
-  }
-
-  const routeCoordinates = coordinates.map(point => ({
+function mapFleetRow(row) {
+  const coordinates = Array.isArray(row.route_coordinates) && row.route_coordinates.length >= 2
+    ? row.route_coordinates : null;
+  const routeCoordinates = coordinates?.map(point => ({
     lat: coordinate(point.lat, -90, 90, 'trasy'),
     lng: coordinate(point.lng, -180, 180, 'trasy'),
-  }));
-  const latitude = row.latitude === null ? null : coordinate(row.latitude, -90, 90, 'GPS');
-  const longitude = row.longitude === null ? null : coordinate(row.longitude, -180, 180, 'GPS');
-  const speedKmh = row.speed_kmh === null ? null : Number(row.speed_kmh);
-  if (speedKmh !== null && (!Number.isFinite(speedKmh) || speedKmh < 0 || speedKmh > 250)) {
-    throw new Error(`Nieprawidłowa prędkość pojazdu ${row.vehicle_id}.`);
+  })) || null;
+  const routeDistanceKm = row.route_distance_km === null || row.route_distance_km === undefined
+    ? null : Number(row.route_distance_km);
+  const routeDurationMinutes = row.route_duration_minutes === null || row.route_duration_minutes === undefined
+    ? null : Number(row.route_duration_minutes);
+  if (routeDistanceKm !== null && (!Number.isFinite(routeDistanceKm) || routeDistanceKm <= 0)) {
+    throw new Error(`Nieprawidłowy dystans trasy pojazdu ${row.vehicle_id}.`);
+  }
+  if (routeDurationMinutes !== null && (!Number.isInteger(routeDurationMinutes) || routeDurationMinutes < 0)) {
+    throw new Error(`Nieprawidłowy czas trasy pojazdu ${row.vehicle_id}.`);
   }
 
-  const order = evaluateDelay({
+  const order = row.order_id === null || row.order_id === undefined ? null : evaluateDelay({
     id: row.order_id,
     route: row.order_route,
     plannedAt: isoDate(row.planned_at),
@@ -78,29 +41,32 @@ function mapFleetRow(row, nowMs) {
     decision: row.decision,
     decisionAt: isoDate(row.decision_at),
   }, 5);
+  const startingPoint = routeCoordinates?.[0] ?? null;
 
   return {
     id: row.vehicle_id,
+    vehicleId: row.vehicle_pk ?? null,
     registration: row.registration,
+    brand: row.brand,
     model: row.model,
-    speedKmh,
+    driver: row.driver_name || null,
     location: {
-      street: row.street,
-      city: row.city,
-      country: row.country,
-      latitude,
-      longitude,
-      updatedAt,
-      ageSeconds: ageMs === null ? null : Math.ceil(ageMs / 1000),
-      stale: ageMs === null || ageMs > STALE_AFTER_MS,
+      latitude: startingPoint?.lat ?? null,
+      longitude: startingPoint?.lng ?? null,
+      source: startingPoint ? 'simulated-route-start' : null,
     },
-    route: {
+    route: row.route_pk === null || row.route_pk === undefined ? null : {
       id: row.route_id,
-      name: row.route_name,
+      orderId: row.route_order_pk,
+      name: row.route_name || row.order_route || 'Trasa planowana',
       coordinates: routeCoordinates,
+      distanceKm: routeDistanceKm,
+      durationMinutes: routeDurationMinutes,
     },
-    order: {
+    order: order ? {
       id: row.order_id,
+      internalId: row.order_pk,
+      activeOrderCount: Number(row.active_order_count ?? 1),
       route: row.order_route,
       status: row.order_status,
       delayStatus: order.status,
@@ -111,128 +77,54 @@ function mapFleetRow(row, nowMs) {
       decision: order.decision,
       decisionAt: order.decisionAt,
       notification: order.notification,
-    },
+    } : null,
   };
 }
 
 function createFleetStore({
   pool: suppliedPool,
-  now = Date.now,
-  routesApiKey = process.env.GOOGLE_ROUTES_API_KEY,
-  fetchImpl = globalThis.fetch,
 } = {}) {
   const getPool = () => suppliedPool || require('./database/db');
   return {
     async list() {
       const { rows } = await getPool().query(`
-        SELECT v.id AS vehicle_id, v.registration, v.model,
-               l.street, l.city, l.country, l.latitude, l.longitude,
-               l.speed_kmh, l.updated_at AS location_updated_at,
-               r.id AS route_id, r.name AS route_name, r.coordinates AS route_coordinates,
-               o.id AS order_id, o.route AS order_route, o.status AS order_status,
+        SELECT COALESCE(v.legacy_vehicle_id, v.vehicle_id::text) AS vehicle_id,
+               v.vehicle_id AS vehicle_pk,
+               v.registration_number AS registration, v.brand, v.model,
+               COALESCE(r.legacy_route_id, r.route_id::text) AS route_id,
+               r.route_id AS route_pk, r.order_id AS route_order_pk,
+               o.route AS route_name, r.route_data AS route_coordinates,
+               r.planned_distance AS route_distance_km,
+               r.planned_duration AS route_duration_minutes,
+               NULLIF(d.driver_name, '') AS driver_name,
+               COALESCE(o.legacy_order_id, o.order_id::text) AS order_id,
+               o.order_id AS order_pk, o.active_order_count,
+               o.route AS order_route, o.status AS order_status,
                o.planned_at, o.eta, o.eta_reliable, o.decision, o.decision_at
-        FROM vehicles v
-        JOIN LATERAL (
-          SELECT vr.id, vr.name, vr.coordinates, vr.order_id
-          FROM vehicle_routes vr
-          WHERE vr.vehicle_id = v.id AND vr.active = true
-          ORDER BY vr.created_at DESC, vr.id
+        FROM vehicle v
+        LEFT JOIN LATERAL (
+          SELECT o.order_id, o.legacy_order_id, o.driver_id, o.route, o.status, o.planned_at,
+                 o.eta, o.eta_reliable, o.decision, o.decision_at, o.created_at,
+                 COUNT(*) OVER () AS active_order_count
+          FROM "order" o
+          WHERE o.vehicle_id = v.vehicle_id AND o.status = 'in_progress'
+          ORDER BY o.created_at DESC, o.order_id DESC
+          LIMIT 1
+        ) o ON true
+        LEFT JOIN driver d ON d.driver_id = o.driver_id
+        LEFT JOIN LATERAL (
+          SELECT r.route_id, r.order_id, r.legacy_route_id, r.route_data,
+                 r.planned_distance, r.planned_duration
+          FROM route r
+          WHERE r.order_id = o.order_id AND r.active = true
+          ORDER BY r.created_at DESC, r.route_id DESC
           LIMIT 1
         ) r ON true
-        LEFT JOIN LATERAL (
-          SELECT vl.street, vl.city, vl.country, vl.latitude, vl.longitude,
-                 vl.speed_kmh, vl.updated_at
-          FROM vehicle_locations vl
-          WHERE vl.vehicle_id = v.id AND vl.route_id = r.id
-          ORDER BY vl.updated_at DESC, vl.id DESC
-          LIMIT 1
-        ) l ON true
-        JOIN transport_orders o ON o.id = r.order_id
         WHERE v.active = true
-        ORDER BY v.id`);
-      return rows.map(row => mapFleetRow(row, now()));
-    },
-    async roadRoute(vehicleId) {
-      if (!routesApiKey) {
-        const error = new Error('Opcjonalna usługa Google Routes API nie jest skonfigurowana.');
-        error.statusCode = 503;
-        throw error;
-      }
-      const { rows } = await getPool().query(`
-        SELECT vr.name, vr.coordinates
-        FROM vehicle_routes vr
-        JOIN vehicles v ON v.id = vr.vehicle_id
-        WHERE v.id = $1 AND v.active = true AND vr.active = true
-        ORDER BY vr.created_at DESC, vr.id
-        LIMIT 1`, [vehicleId]);
-      if (!rows.length) return null;
-
-      const points = rows[0].coordinates;
-      if (!Array.isArray(points) || points.length < 2 || points.length > 12) {
-        const error = new Error('Zapisana trasa nie spełnia wymagań Google Routes API.');
-        error.statusCode = 422;
-        throw error;
-      }
-      const routePoints = points.map(point => ({
-        latitude: coordinate(point.lat, -90, 90, 'trasy'),
-        longitude: coordinate(point.lng, -180, 180, 'trasy'),
-      }));
-      const response = await fetchImpl(ROUTES_API_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': routesApiKey,
-          'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline',
-        },
-        signal: AbortSignal.timeout(15_000),
-        body: JSON.stringify({
-          origin: { location: { latLng: routePoints[0] } },
-          destination: { location: { latLng: routePoints[routePoints.length - 1] } },
-          intermediates: routePoints.slice(1, -1).map(latLng => ({ location: { latLng } })),
-          travelMode: 'DRIVE',
-          routingPreference: 'TRAFFIC_UNAWARE',
-          computeAlternativeRoutes: false,
-          units: 'METRIC',
-        }),
-      });
-      if (!response.ok) {
-        const error = new Error('Google Routes API nie udostępniło trasy. Sprawdź klucz, rozliczenia i limity.');
-        error.statusCode = 502;
-        throw error;
-      }
-      const result = await response.json();
-      const route = result.routes?.[0];
-      if (!route?.polyline?.encodedPolyline) {
-        const error = new Error('Google Routes API nie zwróciło trasy dla tego pojazdu.');
-        error.statusCode = 502;
-        throw error;
-      }
-      const coordinates = decodePolyline(route.polyline.encodedPolyline);
-      if (coordinates.length < 2) {
-        const error = new Error('Google Routes API zwróciło zbyt krótką geometrię trasy.');
-        error.statusCode = 502;
-        throw error;
-      }
-      coordinates.forEach(point => {
-        coordinate(point.lat, -90, 90, 'trasy Google');
-        coordinate(point.lng, -180, 180, 'trasy Google');
-      });
-      const distanceMeters = Number(route.distanceMeters);
-      const durationSeconds = Number.parseFloat(route.duration);
-      if (!Number.isFinite(distanceMeters) || distanceMeters < 0
-        || !Number.isFinite(durationSeconds) || durationSeconds < 0) {
-        const error = new Error('Google Routes API zwróciło nieprawidłowy dystans lub czas trasy.');
-        error.statusCode = 502;
-        throw error;
-      }
-      return {
-        name: rows[0].name,
-        coordinates,
-        distanceMeters,
-        durationSeconds,
-      };
+        ORDER BY v.vehicle_id`);
+      return rows.map(mapFleetRow);
     },
   };
 }
 
-module.exports = { createFleetStore, mapFleetRow, decodePolyline, STALE_AFTER_MS };
+module.exports = { createFleetStore, mapFleetRow };

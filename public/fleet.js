@@ -6,21 +6,15 @@ const delayLabels = {
   missing_data: 'Brak danych ETA',
   eta_update_required: 'Wymaga aktualizacji ETA',
 };
-let fleetMap;
-let mapsApi;
-let mapsPromise;
-let infoWindow;
-let mapsAuthFailed = false;
-let activeRouteLine;
+let fleetMap = null;
+let markersLayer = null;
+let routesLayer = null;
 let selectedVehicleId = null;
-let hoveredVehicleId = null;
 let fleetVehicles = [];
-let roadRoutesEnabled = false;
-let mapId = 'DEMO_MAP_ID';
-const markersByVehicle = new Map();
-const savedRouteLines = new Map();
-const roadRoutesByVehicle = new Map();
 let loading = false;
+let pendingOrderId = null;
+let historicalRoute = null;
+let mapBaseLayerAdded = false;
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -34,207 +28,69 @@ function formatDate(value) {
   return date && Number.isFinite(date.getTime()) ? date.toLocaleString('pl-PL') : 'Brak danych';
 }
 
-function formatNumber(value, digits = 5) {
+function formatNumber(value) {
   return value !== null && value !== undefined && Number.isFinite(Number(value))
-    ? Number(value).toFixed(digits) : 'Brak danych';
+    ? Number(value).toFixed(5)
+    : 'Brak danych';
 }
 
-function showMapMessage(message) {
-  fleetById('fleet-map-status').textContent = message;
-  if (!fleetMap) fleetById('fleet-map').textContent = message;
+function vehicleModel(vehicle) {
+  const brand = (vehicle.brand || '').trim();
+  const model = (vehicle.model || '').trim();
+  if (!brand) return model || 'Brak modelu';
+  if (!model || model.toLocaleLowerCase('pl-PL').startsWith(brand.toLocaleLowerCase('pl-PL'))) {
+    return model || brand;
+  }
+  return `${brand} ${model}`;
 }
 
-async function importMapsLibraries() {
-  const [maps, marker, core] = await Promise.all([
-    window.google.maps.importLibrary('maps'),
-    window.google.maps.importLibrary('marker'),
-    window.google.maps.importLibrary('core'),
-  ]);
-  return { ...maps, ...marker, ...core };
+function setMapStatus(message) {
+  const status = fleetById('fleet-map-status');
+  if (status) status.textContent = message;
 }
 
-function loadGoogleMaps(apiKey) {
-  if (window.google?.maps?.importLibrary) return importMapsLibraries();
-  if (mapsPromise) return mapsPromise;
-  mapsPromise = new Promise((resolve, reject) => {
-    const callbackName = 'outpostGoogleMapsLoaded';
-    const script = document.createElement('script');
-    mapsAuthFailed = false;
-    window[callbackName] = () => {
-      delete window[callbackName];
-      importMapsLibraries().then(resolve, reject);
-    };
-    window.gm_authFailure = () => {
-      showMapMessage('Google Maps odrzuciło klucz API. Sprawdź ograniczenia klucza i włączone API.');
-    };
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&callback=${callbackName}&loading=async&v=weekly`;
-    script.async = true;
-    script.onerror = () => reject(new Error('Nie udało się załadować Google Maps. Sprawdź połączenie, klucz i jego ograniczenia.'));
-    document.head.appendChild(script);
-  }).catch(error => {
-    mapsPromise = null;
-    throw error;
-  });
-  return mapsPromise;
-}
-
-function mapInfoContent(vehicle) {
+function popupContent(vehicle) {
   const content = document.createElement('div');
-  const title = node('strong', `${vehicle.registration} · ${vehicle.model}`);
-  const address = node('p', `${vehicle.location.street || 'Brak ulicy'}, ${vehicle.location.city || 'Brak miasta'}, ${vehicle.location.country || 'Brak kraju'}`);
-  const speed = node('p', `Prędkość: ${vehicle.speedKmh === null ? 'Brak danych' : `${vehicle.speedKmh} km/h`}`);
-  const order = node('p', `Zlecenie ${vehicle.order.id}: ${executionLabels[vehicle.order.status] || vehicle.order.status}`);
-  const route = node('p', `Trasa: ${vehicle.route.name}`);
-  content.append(title, address, speed, order, route);
+  const title = node('strong', `${vehicle.registration} · ${vehicleModel(vehicle)}`);
+  const details = [
+    `Zlecenie: ${vehicle.order.id}`,
+    `Trasa: ${vehicle.order.route || vehicle.route.name}`,
+    'Pozycja symulowana – początek trasy',
+  ];
+  content.append(title, ...details.map(text => node('p', text)));
   return content;
 }
 
-function getVehicle(id) {
-  return fleetVehicles.find(vehicle => vehicle.id === id);
+function routePoints(vehicle) {
+  const coordinates = vehicle.route && vehicle.route.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return [];
+  return coordinates.map(point => [point.lat, point.lng]);
 }
 
-function getDisplayedRoute(vehicle) {
-  const roadRoute = roadRoutesByVehicle.get(vehicle.id);
-  return roadRoute?.routeId === vehicle.route.id ? roadRoute.route : null;
-}
-
-function routeCoordinates(vehicle) {
-  return getDisplayedRoute(vehicle)?.coordinates || vehicle.route.coordinates;
-}
-
-function createRouteLine(vehicle, { highlight = false, map = fleetMap } = {}) {
-  return new mapsApi.Polyline({
-    map,
-    path: routeCoordinates(vehicle),
-    strokeColor: highlight ? '#3b82f6' : '#7b879a',
-    strokeOpacity: highlight ? 0.96 : 0.38,
-    strokeWeight: highlight ? 6 : 3,
-    zIndex: highlight ? 10 : 1,
-  });
-}
-
-function updateSavedRoutes() {
-  const currentRoutes = new Set(fleetVehicles.map(vehicle => vehicle.route.id));
-  for (const [routeId, routeLine] of savedRouteLines) {
-    if (!currentRoutes.has(routeId)) {
-      routeLine.setMap(null);
-      savedRouteLines.delete(routeId);
-    }
+function renderRoutes() {
+  if (!routesLayer) return;
+  routesLayer.clearLayers();
+  for (const vehicle of activeVehicles()) {
+    const points = routePoints(vehicle);
+    if (!points.length) continue;
+    const isSelected = vehicle.vehicleId === selectedVehicleId;
+    const route = window.L.polyline(points, {
+      color: isSelected ? '#3B82F6' : '#586b86',
+      weight: isSelected ? 5 : 3,
+      opacity: isSelected ? 0.96 : selectedVehicleId ? 0.28 : 0.5,
+      lineCap: 'round',
+      lineJoin: 'round',
+    }).addTo(routesLayer);
+    route.on('click', () => selectVehicle(vehicle.vehicleId));
   }
-  for (const vehicle of fleetVehicles) {
-    let routeLine = savedRouteLines.get(vehicle.route.id);
-    if (!routeLine) {
-      routeLine = createRouteLine(vehicle);
-      savedRouteLines.set(vehicle.route.id, routeLine);
-    } else {
-      routeLine.setPath(vehicle.route.coordinates);
-    }
-  }
-}
-
-function fitBounds(points) {
-  if (!points.length) return;
-  const bounds = new mapsApi.LatLngBounds();
-  points.forEach(point => bounds.extend(point));
-  fleetMap.fitBounds(bounds, 48);
-}
-
-function showAllVehicles({ fit = true } = {}) {
-  selectedVehicleId = null;
-  hoveredVehicleId = null;
-  if (activeRouteLine) activeRouteLine.setMap(null);
-  activeRouteLine = null;
-  if (infoWindow) infoWindow.close();
-  fleetById('fleet-details').hidden = true;
-  fleetById('fleet-map-status').textContent = '';
-  if (fleetMap && mapsApi) updateSavedRoutes();
-  if (fit && fleetMap && mapsApi) {
-    fitBounds(fleetVehicles
-      .filter(vehicle => Number.isFinite(vehicle.location.latitude) && Number.isFinite(vehicle.location.longitude))
-      .map(vehicle => ({ lat: vehicle.location.latitude, lng: vehicle.location.longitude })));
-  }
-  renderVehicleList();
-}
-
-function displayRoute(vehicle, { fit = false, preview = false } = {}) {
-  if (!fleetMap || !mapsApi) return;
-  if (activeRouteLine) activeRouteLine.setMap(null);
-  activeRouteLine = createRouteLine(vehicle, { highlight: true });
-  if (fit) {
-    const points = [...routeCoordinates(vehicle)];
-    if (Number.isFinite(vehicle.location.latitude) && Number.isFinite(vehicle.location.longitude)) {
-      points.push({ lat: vehicle.location.latitude, lng: vehicle.location.longitude });
-    }
-    fitBounds(points);
-  }
-  if (!preview) {
-    fleetById('fleet-map-status').textContent = `${vehicle.route.name} · zlecenie ${vehicle.order.id}`;
-  }
-}
-
-function showMarkerInfo(vehicle, brief = false) {
-  if (!infoWindow || !fleetMap) return;
-  infoWindow.setContent(brief
-    ? node('span', `${vehicle.registration} · ${vehicle.model} · ${vehicle.order.id}`)
-    : mapInfoContent(vehicle));
-  const marker = markersByVehicle.get(vehicle.id)?.marker;
-  if (marker) infoWindow.open({ map: fleetMap, anchor: marker });
-}
-
-function makeMarker(vehicle) {
-  const vehicleId = vehicle.id;
-  const pin = new mapsApi.PinElement({
-    glyphText: '🚚',
-    background: vehicle.location.stale ? '#c0644e' : '#3b82f6',
-    glyphColor: '#ffffff',
-    scale: 1.2,
-  });
-  const marker = new mapsApi.AdvancedMarkerElement({
-    map: fleetMap,
-    position: { lat: vehicle.location.latitude, lng: vehicle.location.longitude },
-    title: `${vehicle.registration} · ${vehicle.model} · zlecenie ${vehicle.order.id}`,
-    gmpClickable: true,
-  });
-  marker.append(pin);
-  marker.addEventListener('gmp-click', () => selectVehicle(vehicleId));
-  marker.addEventListener('pointerenter', () => {
-    const current = getVehicle(vehicleId);
-    if (current) showMarkerInfo(current, true);
-  });
-  marker.addEventListener('pointerleave', () => {
-    const current = getVehicle(vehicleId);
-    if (selectedVehicleId === vehicleId && current) showMarkerInfo(current);
-    else infoWindow?.close();
-  });
-  return { marker, pin };
-}
-
-function updateMarkers() {
-  const currentIds = new Set(fleetVehicles.map(vehicle => vehicle.id));
-  for (const [id, entry] of markersByVehicle) {
-    if (!currentIds.has(id)) {
-      entry.marker.map = null;
-      markersByVehicle.delete(id);
-    }
-  }
-  for (const vehicle of fleetVehicles) {
-    const hasPosition = Number.isFinite(vehicle.location.latitude) && Number.isFinite(vehicle.location.longitude);
-    let entry = markersByVehicle.get(vehicle.id);
-    if (!hasPosition) {
-      if (entry) entry.marker.map = null;
-      continue;
-    }
-    if (!entry) {
-      entry = makeMarker(vehicle);
-      markersByVehicle.set(vehicle.id, entry);
-    } else {
-      entry.marker.map = fleetMap;
-      entry.marker.position = { lat: vehicle.location.latitude, lng: vehicle.location.longitude };
-      entry.marker.title = `${vehicle.registration} · ${vehicle.model} · zlecenie ${vehicle.order.id}`;
-      entry.pin.background = vehicle.location.stale ? '#c0644e' : '#3b82f6';
-      entry.marker.replaceChildren(entry.pin);
-    }
-    entry.vehicle = vehicle;
+  if (historicalRoute) {
+    window.L.polyline(historicalRoute.points, {
+      color: '#3B82F6',
+      weight: 5,
+      opacity: 0.96,
+      lineCap: 'round',
+      lineJoin: 'round',
+    }).addTo(routesLayer);
   }
 }
 
@@ -243,108 +99,268 @@ function appendDetail(list, label, value) {
 }
 
 function showVehicleDetails(vehicle) {
-  const panel = fleetById('fleet-details');
-  const content = document.createElement('dl');
-  content.className = 'fleet-details-grid';
-  const roadRoute = getDisplayedRoute(vehicle);
-  const path = routeCoordinates(vehicle);
-  const routeDescription = roadRoute
-    ? `Google Routes API · ${(roadRoute.distanceMeters / 1000).toFixed(1)} km · ${Math.round(roadRoute.durationSeconds / 60)} min`
-    : `Uproszczona geometria podglądowa`;
-  appendDetail(content, 'Model', vehicle.model);
-  appendDetail(content, 'Rejestracja', vehicle.registration);
-  appendDetail(content, 'Transport', `${vehicle.order.id} · ${vehicle.order.route}`);
-  appendDetail(content, 'Prędkość', vehicle.speedKmh === null ? 'Brak danych' : `${vehicle.speedKmh} km/h`);
-  appendDetail(content, 'Położenie', `${vehicle.location.street || 'Brak ulicy'}, ${vehicle.location.city || 'Brak miasta'}, ${vehicle.location.country || 'Brak kraju'}`);
-  appendDetail(content, 'Współrzędne GPS', `${formatNumber(vehicle.location.latitude)}, ${formatNumber(vehicle.location.longitude)}`);
-  appendDetail(content, 'Status transportu', executionLabels[vehicle.order.status] || vehicle.order.status);
-  appendDetail(content, 'Ocena ETA (FR-02)', delayLabels[vehicle.order.delayStatus] || vehicle.order.delayStatus);
-  appendDetail(content, 'Ostatnia aktualizacja GPS', formatDate(vehicle.location.updatedAt));
-  appendDetail(content, 'Aktualność GPS', vehicle.location.stale
-    ? `Nieaktualne${vehicle.location.ageSeconds === null ? '' : ` · ${vehicle.location.ageSeconds} s temu`}`
-    : `Aktualne · ${vehicle.location.ageSeconds} s temu`);
-  appendDetail(content, 'Trasa', vehicle.route.name);
-  appendDetail(content, 'Początek / koniec', `${formatNumber(path[0]?.lat)}, ${formatNumber(path[0]?.lng)} → ${formatNumber(path[path.length - 1]?.lat)}, ${formatNumber(path[path.length - 1]?.lng)}`);
-  appendDetail(content, 'Przebieg', routeDescription);
+  const content = node('dl', undefined, 'fleet-details-grid');
+  const order = vehicle.order;
+  appendDetail(content, 'Numer zlecenia', order ? order.id : 'Brak aktywnego zlecenia');
+  appendDetail(content, 'Trasa', order
+    ? order.route || vehicle.route?.name || 'Brak danych trasy'
+    : 'Brak aktywnego transportu');
+  appendDetail(content, 'Pojazd', `${vehicle.registration} · ${vehicleModel(vehicle)}`);
+  appendDetail(content, 'Kierowca', vehicle.driver || 'Brak danych');
+  appendDetail(content, 'Status transportu', order
+    ? executionLabels[order.status] || order.status
+    : 'Brak aktywnego transportu');
+  if (order) {
+    appendDetail(content, 'Planowana dostawa', formatDate(order.plannedAt));
+    appendDetail(content, 'ETA', order.etaReliable ? formatDate(order.eta) : 'Brak wiarygodnego ETA');
+    appendDetail(content, 'Opóźnienie', Number.isFinite(order.delayMinutes) && order.delayMinutes > 0
+      ? `${order.delayMinutes} min`
+      : order.delayStatus === 'on_time' ? 'Brak' : delayLabels[order.delayStatus] || 'Brak danych');
+  }
+  appendDetail(content, 'Pozycja', vehicle.location.source === 'simulated-route-start'
+    ? 'Pozycja symulowana – początek trasy'
+    : 'Brak pozycji; trasa nie ma geometrii');
+  appendDetail(content, 'Zapisana geometria', routePoints(vehicle).length
+    ? 'Dostępna'
+    : 'Brak zapisanej geometrii trasy');
   fleetById('fleet-details-content').replaceChildren(content);
-  const roadButton = fleetById('fleet-road-route');
-  roadButton.hidden = !roadRoutesEnabled;
-  roadButton.disabled = false;
-  roadButton.textContent = roadRoute ? 'Wyznacz ponownie trasę drogową' : 'Wyznacz trasę po drogach';
-  fleetById('fleet-road-status').textContent = '';
-  panel.hidden = false;
+  fleetById('fleet-details').hidden = false;
 }
 
-function renderVehicleList() {
-  const cards = fleetVehicles.map(vehicle => {
-    const card = node('button', undefined, `fleet-vehicle-card${vehicle.location.stale ? ' gps-stale-row' : ''}${selectedVehicleId === vehicle.id ? ' selected' : ''}`);
-    card.type = 'button';
-    card.setAttribute('aria-pressed', String(selectedVehicleId === vehicle.id));
-    const identity = document.createElement('span');
-    identity.append(node('strong', `${vehicle.registration} · ${vehicle.model}`));
-    identity.append(node('small', `${vehicle.order.id} · ${executionLabels[vehicle.order.status] || vehicle.order.status}`));
-    const gps = node('span', vehicle.location.stale ? 'GPS nieaktualny' : 'GPS aktualny', `gps-badge ${vehicle.location.stale ? 'gps-stale' : 'gps-fresh'} fleet-card-status`);
-    const route = node('span', `${vehicle.route.name} · ${vehicle.speedKmh === null ? 'brak prędkości' : `${vehicle.speedKmh} km/h`}`, 'fleet-card-route');
-    const action = node('span', 'Pokaż trasę', 'fleet-card-action');
-    card.append(identity, gps, route, action);
-    card.addEventListener('click', () => selectVehicle(vehicle.id));
-    card.addEventListener('pointerenter', () => {
-      hoveredVehicleId = vehicle.id;
-      displayRoute(vehicle, { preview: true });
-    });
-    card.addEventListener('pointerleave', () => {
-      if (hoveredVehicleId === vehicle.id) hoveredVehicleId = null;
-      const selected = getVehicle(selectedVehicleId);
-      if (selected) displayRoute(selected);
-      else {
-        if (activeRouteLine) activeRouteLine.setMap(null);
-        activeRouteLine = null;
-      }
-    });
-    return card;
+function activeVehicles() {
+  return fleetVehicles.filter(vehicle => {
+    const order = vehicle.order;
+    const route = vehicle.route;
+    return order
+      && order.status === 'in_progress'
+      && order.activeOrderCount === 1
+      && route
+      && route.orderId === order.internalId
+      && routePoints(vehicle).length >= 2;
   });
-  if (!cards.length) cards.push(node('p', 'Brak aktywnych pojazdów w bazie.'));
-  fleetById('fleet-vehicles').replaceChildren(...cards);
+}
+
+function statusBadge(order) {
+  const group = node('span', undefined, 'fleet-status-group');
+  const transportStatus = executionLabels[order.status] || order.status || 'Brak danych';
+  group.append(node('span', transportStatus, 'fleet-status-badge fleet-status-in_progress'));
+  const delayLabel = delayLabels[order.delayStatus];
+  if (delayLabel && order.delayStatus !== 'on_time') {
+    const delay = Number.isFinite(order.delayMinutes) && order.delayMinutes > 0
+      ? `${delayLabel} · +${order.delayMinutes} min`
+      : delayLabel;
+    group.append(node('span', delay, `fleet-status-badge fleet-status-${order.delayStatus}`));
+  }
+  return group;
+}
+
+function renderRoutesTable() {
+  const active = activeVehicles();
+  const rows = active.map(vehicle => {
+    const order = vehicle.order;
+    const row = node('tr', undefined, selectedVehicleId === vehicle.vehicleId ? 'selected' : '');
+    row.setAttribute('aria-selected', String(selectedVehicleId === vehicle.vehicleId));
+    row.addEventListener('click', () => selectVehicle(vehicle.vehicleId));
+
+    const orderCell = node('td');
+    orderCell.append(node('strong', order.id));
+    const routeCell = node('td', order.route || vehicle.route?.name || 'Brak danych trasy');
+    const driverCell = node('td', vehicle.driver || '—');
+    const vehicleCell = node('td');
+    vehicleCell.append(
+      node('strong', vehicle.registration),
+      node('small', vehicleModel(vehicle)),
+    );
+    const statusCell = node('td');
+    statusCell.append(statusBadge(order));
+    const etaCell = node('td', order.etaReliable ? formatDate(order.eta) : 'Brak wiarygodnego ETA');
+    const actionsCell = node('td');
+    const show = node('button', 'Pokaż na mapie', 'fleet-route-action secondary');
+    show.type = 'button';
+    show.addEventListener('click', event => {
+      event.stopPropagation();
+      selectVehicle(vehicle.vehicleId);
+    });
+    actionsCell.append(show);
+    row.append(orderCell, routeCell, driverCell, vehicleCell, statusCell, etaCell, actionsCell);
+    return row;
+  });
+  const activeWithoutGeometry = fleetVehicles.filter(vehicle =>
+    vehicle.order?.status === 'in_progress' && !active.includes(vehicle));
+  if (!rows.length && !activeWithoutGeometry.length) {
+    const row = node('tr');
+    const empty = node('td', 'Brak aktywnych transportów.', 'fleet-empty');
+    empty.colSpan = 7;
+    row.append(empty);
+    rows.push(row);
+  }
+  if (activeWithoutGeometry.length) {
+    const row = node('tr');
+    const missingIds = activeWithoutGeometry.map(vehicle => vehicle.order.id).join(', ');
+    const message = node('td', `Brak jednoznacznej aktywnej trasy z geometrią dla zleceń: ${missingIds}.`, 'fleet-empty');
+    message.colSpan = 7;
+    row.append(message);
+    rows.push(row);
+  }
+  fleetById('fleet-routes').replaceChildren(...rows);
+  fleetById('fleet-route-count').textContent = `${activeVehicles().length} aktywnych`;
+}
+
+function showAllVehicles() {
+  selectedVehicleId = null;
+  historicalRoute = null;
+  setMapStatus('');
+  fleetById('fleet-details').hidden = true;
+  renderRoutes();
+  renderRoutesTable();
+  if (fleetMap && markersLayer) {
+    for (const marker of markersLayer.getLayers()) marker.setOpacity(1);
+    const bounds = markersLayer.getBounds();
+    if (bounds.isValid()) fleetMap.fitBounds(bounds, { padding: [28, 28] });
+  }
 }
 
 function selectVehicle(id) {
-  const vehicle = getVehicle(id);
+  const vehicle = fleetVehicles.find(item => item.vehicleId === id);
   if (!vehicle) return;
+  if (!activeVehicles().includes(vehicle)) return;
+  historicalRoute = null;
+  setMapStatus('');
   selectedVehicleId = id;
-  hoveredVehicleId = null;
   showVehicleDetails(vehicle);
-  displayRoute(vehicle, { fit: true });
-  showMarkerInfo(vehicle);
-  renderVehicleList();
+  renderRoutes();
+  renderRoutesTable();
+  if (fleetMap) {
+    const points = routePoints(vehicle);
+    if (points.length) fleetMap.fitBounds(window.L.latLngBounds(points), { padding: [28, 28] });
+  }
+  for (const marker of markersLayer?.getLayers() || []) {
+    marker.setOpacity(marker.vehicleId === id ? 1 : 0.45);
+  }
+  const marker = (markersLayer?.getLayers() || []).find(item => item.vehicleId === id);
+  if (marker) marker.openPopup();
 }
 
-function renderVehicles(vehicles, { fitAll = false } = {}) {
-  fleetVehicles = vehicles;
-  for (const [vehicleId, saved] of roadRoutesByVehicle) {
-    const vehicle = getVehicle(vehicleId);
-    if (!vehicle || vehicle.route.id !== saved.routeId) roadRoutesByVehicle.delete(vehicleId);
+function selectOrder(orderId) {
+  if (typeof orderId !== 'string' || !orderId) return;
+  const activeOrder = fleetVehicles.find(item => item.order
+    && item.order.id === orderId && item.order.status === 'in_progress');
+  if (activeOrder && !activeVehicles().includes(activeOrder)) {
+    pendingOrderId = null;
+    fleetById('fleet-error').textContent = `Zlecenie ${orderId} nie ma jednoznacznej aktywnej trasy z geometrią.`;
+    return;
   }
-  renderVehicleList();
+  const vehicle = activeVehicles().find(item => item.order.id === orderId);
+  if (vehicle) {
+    pendingOrderId = null;
+    selectVehicle(vehicle.vehicleId);
+    return;
+  }
+  if (loading) {
+    pendingOrderId = orderId;
+    return;
+  }
+  pendingOrderId = null;
+  return showHistoricalRoute(orderId);
+}
+
+async function showHistoricalRoute(orderId) {
+  fleetById('fleet-error').textContent = '';
+  try {
+    const response = await fetch(`/api/routes/orders/${encodeURIComponent(orderId)}/locations`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Nie udało się pobrać zapisanej trasy.');
+    const order = data.order;
+    const coordinates = order?.currentRoute?.coordinates;
+    if (order?.status !== 'completed'
+      || !Array.isArray(coordinates) || coordinates.length < 2
+      || coordinates.some(point => !point
+        || !Number.isFinite(point.lat) || point.lat < -90 || point.lat > 90
+        || !Number.isFinite(point.lng) || point.lng < -180 || point.lng > 180)) {
+      throw new Error('Dla zakończonego zlecenia nie ma poprawnej zapisanej geometrii trasy.');
+    }
+    historicalRoute = {
+      orderId: order.id,
+      points: coordinates.map(point => [point.lat, point.lng]),
+    };
+    selectedVehicleId = null;
+    fleetById('fleet-details').hidden = true;
+    for (const marker of markersLayer?.getLayers() || []) marker.setOpacity(1);
+    renderRoutes();
+    renderRoutesTable();
+    setMapStatus(`Trasa historyczna zlecenia ${order.id}`);
+    if (fleetMap) fleetMap.fitBounds(window.L.latLngBounds(historicalRoute.points), { padding: [28, 28] });
+  } catch (error) {
+    historicalRoute = null;
+    renderRoutes();
+    fleetById('fleet-error').textContent = error.message || 'Nie udało się pobrać zapisanej trasy.';
+  }
+}
+
+function updateMap() {
+  if (!fleetMap) return;
+  markersLayer.clearLayers();
+  for (const vehicle of activeVehicles()) {
+    const points = routePoints(vehicle);
+    if (!points.length) continue;
+    const icon = window.L.divIcon({
+      className: 'outpost-marker',
+      html: '<span aria-hidden="true"></span>',
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+    const marker = window.L.marker(points[0], { icon, keyboard: true }).addTo(markersLayer);
+    marker.vehicleId = vehicle.vehicleId;
+    marker.bindPopup(popupContent(vehicle));
+    marker.on('click', () => selectVehicle(marker.vehicleId));
+  }
+  renderRoutes();
+  if (historicalRoute && fleetMap) {
+    fleetMap.fitBounds(window.L.latLngBounds(historicalRoute.points), { padding: [28, 28] });
+  } else if (!selectedVehicleId) {
+    const bounds = markersLayer.getBounds();
+    if (bounds.isValid()) fleetMap.fitBounds(bounds, { padding: [28, 28] });
+  }
+}
+
+function renderVehicles(vehicles) {
+  fleetVehicles = vehicles;
   fleetById('fleet-count').textContent = `Pojazdy: ${vehicles.length}`;
-  if (!fleetMap || !mapsApi) return;
-  updateMarkers();
-  updateSavedRoutes();
-  const selected = getVehicle(selectedVehicleId);
-  if (selected) {
-    showVehicleDetails(selected);
-    displayRoute(selected);
-  } else if (hoveredVehicleId && getVehicle(hoveredVehicleId)) {
-    displayRoute(getVehicle(hoveredVehicleId), { preview: true });
-  } else {
-    showAllVehicles({ fit: fitAll });
+  fleetById('active-transports').textContent = `Aktywne transporty: ${vehicles.filter(vehicle => vehicle.order?.status === 'in_progress').length}`;
+  fleetById('unassigned-vehicles').textContent = `Bez zlecenia: ${vehicles.filter(vehicle => !vehicle.order).length}`;
+  renderRoutesTable();
+  updateMap();
+  if (pendingOrderId) {
+    const requestedOrderId = pendingOrderId;
+    pendingOrderId = null;
+    const activeOrder = fleetVehicles.find(vehicle => vehicle.order
+      && vehicle.order.id === requestedOrderId && vehicle.order.status === 'in_progress');
+    const requestedVehicle = activeVehicles().find(vehicle => vehicle.order.id === requestedOrderId);
+    if (requestedVehicle) {
+      selectVehicle(requestedVehicle.vehicleId);
+      return;
+    }
+    if (activeOrder) {
+      fleetById('fleet-error').textContent = `Zlecenie ${requestedOrderId} nie ma jednoznacznej aktywnej trasy z geometrią.`;
+      return;
+    }
+    showHistoricalRoute(requestedOrderId);
+  }
+  if (selectedVehicleId) {
+    const selected = fleetVehicles.find(vehicle => vehicle.vehicleId === selectedVehicleId);
+    if (selected && activeVehicles().includes(selected)) selectVehicle(selected.vehicleId);
+    else {
+      selectedVehicleId = null;
+      fleetById('fleet-details').hidden = true;
+      renderRoutesTable();
+      renderRoutes();
+    }
   }
 }
 
 async function loadFleet() {
   if (loading) return;
   loading = true;
-  const refresh = fleetById('fleet-refresh');
-  refresh.disabled = true;
   fleetById('fleet-error').textContent = '';
   try {
     const response = await fetch('/api/vehicles');
@@ -352,85 +368,58 @@ async function loadFleet() {
     if (!response.ok) throw new Error(data.error || 'Nie udało się pobrać floty.');
     if (!Array.isArray(data.vehicles)) throw new Error('API zwróciło nieprawidłowy format danych floty.');
     renderVehicles(data.vehicles);
-
-    let config;
-    try {
-      const configResponse = await fetch('/api/config');
-      config = await configResponse.json();
-      if (!configResponse.ok) throw new Error(config.error || 'Nie udało się pobrać konfiguracji mapy.');
-    } catch (error) {
-      roadRoutesEnabled = false;
-      showMapMessage(error.message || 'Nie udało się pobrać konfiguracji mapy.');
-      return;
-    }
-    roadRoutesEnabled = Boolean(config.roadRoutesEnabled);
-    mapId = config.googleMapsMapId || 'DEMO_MAP_ID';
-    if (!config.googleMapsApiKey) {
-      showMapMessage('Brak GOOGLE_MAPS_API_KEY. Skonfiguruj ograniczony klucz Google Maps, aby wyświetlić mapę.');
-      return;
-    }
-
-    try {
-      mapsApi = await loadGoogleMaps(config.googleMapsApiKey);
-      if (mapsAuthFailed) throw new Error('Google Maps odrzuciło klucz API. Sprawdź ograniczenia klucza i włączone API.');
-      if (!fleetMap) {
-        fleetById('fleet-map').replaceChildren();
-        fleetById('fleet-map').classList.add('google-map-ready');
-        fleetMap = new mapsApi.Map(fleetById('fleet-map'), {
-          center: { lat: 52.1, lng: 18.8 },
-          zoom: 5,
-          mapId,
-          mapTypeControl: false,
-        });
-        infoWindow = new mapsApi.InfoWindow();
-      }
-      if (mapsAuthFailed) throw new Error('Google Maps odrzuciło klucz API. Sprawdź ograniczenia klucza i włączone API.');
-      fleetById('fleet-map-status').textContent = '';
-      renderVehicles(data.vehicles, { fitAll: !selectedVehicleId });
-    } catch (error) {
-      showMapMessage(error.message || 'Nie udało się uruchomić Google Maps.');
-    }
   } catch (error) {
     fleetById('fleet-error').textContent = error.message || 'Nie udało się pobrać floty.';
   } finally {
     loading = false;
-    refresh.disabled = false;
   }
 }
 
-async function requestRoadRoute() {
-  const vehicle = getVehicle(selectedVehicleId);
-  if (!vehicle || !roadRoutesEnabled) return;
-  const accepted = window.confirm('Wyznaczenie trasy wysyła żądanie do Google Routes API i może naliczyć opłatę. Kontynuować?');
-  if (!accepted) return;
-
-  const button = fleetById('fleet-road-route');
-  const status = fleetById('fleet-road-status');
-  button.disabled = true;
-  status.textContent = 'Wyznaczanie trasy drogowej…';
-  try {
-    const response = await fetch(`/api/vehicles/${encodeURIComponent(vehicle.id)}/road-route`, { method: 'POST' });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Google Routes API nie zwróciło trasy.');
-    if (!Array.isArray(data.route?.coordinates) || data.route.coordinates.length < 2) {
-      throw new Error('API zwróciło nieprawidłową geometrię trasy.');
-    }
-    roadRoutesByVehicle.set(vehicle.id, { routeId: vehicle.route.id, route: data.route });
-    showVehicleDetails(vehicle);
-    displayRoute(vehicle, { fit: true });
-    status.textContent = 'Trasa drogowa otrzymana. To trasa dla samochodu; może nie uwzględniać ograniczeń dla ciężarówek.';
-  } catch (error) {
-    status.textContent = error.message || 'Nie udało się wyznaczyć trasy drogowej.';
-  } finally {
-    button.disabled = false;
+function initializeMap() {
+  if (fleetMap || !fleetById('fleet-map') || fleetById('fleet-view').hidden || !window.L) return;
+  fleetMap = window.L.map('fleet-map', { minZoom: 4, zoomControl: true }).setView([52.1, 19.2], 6);
+  fleetMap.attributionControl.addAttribution(
+    '<a href="https://openfreemap.org/">OpenFreeMap</a> · <a href="https://www.openmaptiles.org/">© OpenMapTiles</a> · <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> · <a href="https://openrouteservice.org/">OpenRouteService / HeiGIT</a>',
+  );
+  markersLayer = window.L.featureGroup().addTo(fleetMap);
+  routesLayer = window.L.featureGroup().addTo(fleetMap);
+  if (window.outpostMapLayer) {
+    window.outpostMapLayer.addTo(fleetMap);
+    mapBaseLayerAdded = true;
+    setMapStatus('');
   }
+  updateMap();
 }
 
-// Osobny widok HTML: nawigacja odbywa się przez zwykłe linki między stronami.
-// Dane i mapa są inicjowane po otwarciu strony monitoringu floty.
+function handleMapReady() {
+  if (fleetById('fleet-view').hidden) return;
+  initializeMap();
+  if (fleetMap && window.outpostMapLayer && !mapBaseLayerAdded) {
+    window.outpostMapLayer.addTo(fleetMap);
+    mapBaseLayerAdded = true;
+    setMapStatus('');
+  } else if (!window.outpostMapLayer) {
+    setMapStatus('Nie udało się załadować stylu mapy. Dane floty pozostają dostępne poniżej.');
+  }
+  updateMap();
+}
+
 if (fleetById('fleet-view')) {
-  fleetById('fleet-refresh').addEventListener('click', loadFleet);
-  fleetById('fleet-show-all').addEventListener('click', () => showAllVehicles());
-  fleetById('fleet-road-route').addEventListener('click', requestRoadRoute);
+  fleetById('fleet-show-all').addEventListener('click', showAllVehicles);
+  fleetById('fleet-details-close').addEventListener('click', () => {
+    fleetById('fleet-details').hidden = true;
+  });
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('outpost-refresh-fleet', loadFleet);
+    document.addEventListener('outpost-map-ready', handleMapReady);
+    document.addEventListener('outpost-select-order', event => selectOrder(event.detail?.orderId));
+    document.addEventListener('outpost-fleet-view-visible', () => {
+      initializeMap();
+      if (window.outpostMapReady) handleMapReady();
+      if (fleetMap && typeof fleetMap.invalidateSize === 'function') fleetMap.invalidateSize({ pan: false });
+    });
+  }
+  initializeMap();
+  if (window.outpostMapReady) handleMapReady();
   loadFleet();
 }

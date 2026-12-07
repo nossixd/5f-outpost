@@ -16,9 +16,17 @@ function setup() {
   }
   const ids = ['error','success','alerts','orders','details','detail-content','detail-actions','detail-error','notifications','notification-list','notification-count','open-notifications','refresh','eta-dialog','eta-order','eta-input','eta-error','eta-form','eta-cancel','complete-dialog','complete-confirmation','complete-error','complete-confirm','complete-cancel'];
   const elements = Object.fromEntries(ids.map(id => [id, element()]));
-  const requests = []; const store = createOrderStore('demo');
+  const requests = []; const dispatched = []; const store = createOrderStore('demo');
   vm.runInNewContext(readFileSync('public/app.js', 'utf8'), {
-    document: { getElementById: id => elements[id], createElement: element, querySelectorAll: () => [] },
+    document: {
+      getElementById: id => elements[id],
+      createElement: element,
+      querySelectorAll: () => [],
+      dispatchEvent: event => { dispatched.push(event.type); },
+    },
+    CustomEvent: class CustomEvent {
+      constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
+    },
     fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
   });
   async function complete(index, failure = false) {
@@ -36,7 +44,7 @@ function setup() {
     request.resolve({ ok: !failure, json: async () => failure ? { error: 'Błąd zapisu' } : { orders, order: orders.find(order => order.id === id) } });
     await new Promise(resolve => setImmediate(resolve));
   }
-  return { elements, requests, complete, store };
+  return { elements, requests, complete, store, dispatched };
 }
 const click = element => element.listeners.click();
 const cardActions = card => card.children[2].children;
@@ -78,8 +86,8 @@ test('interfejs: błąd zapisu nie usuwa alertu i pozwala ponowić akcję', asyn
   assert.equal(elements['notification-count'].textContent, '2');
 });
 
-test('interfejs: potwierdzenie zakończenia, anulowanie i oznaczenie udanego zapisu', async () => {
-  const { elements, requests, complete, store } = setup(); await complete(0);
+test('interfejs: potwierdzenie zakończenia, anulowanie, sukces i odświeżenie widoków', async () => {
+  const { elements, requests, complete, store, dispatched } = setup(); await complete(0);
   const actions = elements.orders.children[0].children[5].children;
   assert.equal(actions[0].textContent, 'Zakończ transport');
   click(actions[0]);
@@ -98,4 +106,6 @@ test('interfejs: potwierdzenie zakończenia, anulowanie i oznaczenie udanego zap
   assert.match(elements.success.textContent, /Transport TR-001 zakończono/);
   assert.equal(elements.orders.children[0].children[4].children[0].textContent, 'Zakończono');
   assert.equal(elements.orders.children[0].children[5].children.length, 1);
+  assert.ok(dispatched.includes('outpost-order-completed'));
+  assert.ok(dispatched.includes('outpost-refresh-fleet'));
 });

@@ -13,10 +13,10 @@ zgłoszeń FR-03. Historia 2 obsługuje wykrywanie opóźnień (FR-02).
 - Tryb demo nie wymaga PostgreSQL.
 - Tryb PostgreSQL wymaga serwera PostgreSQL, klienta `psql` i konfiguracji środowiska.
 
-Integracja mapy nie wymaga migracji ani ponownego seedowania. Dla istniejącej,
-działającej bazy zachowaj aktualny `.env` i `DB_NAME=outpost_db`; poniższe polecenia
-tworzenia bazy/schematu dotyczą wyłącznie nowej instalacji. Nie wykonuj ich ponownie
-na bazie zawierającej dane, aby uruchomić mapę.
+Leaflet nie wymaga klucza ani migracji mapowej. Monitoring PostgreSQL używa tabel
+docelowego schematu ERD, który należy przygotować świadomie osobną migracją. Zachowaj
+istniejący `.env`; testy migracji poniżej są ograniczone do osobnej bazy `outpost_test`
+i nigdy nie uruchamiają migracji na `outpost_db`.
 
 Jeżeli PostgreSQL nie jest zainstalowany, zainstaluj serwer PostgreSQL dla Windows
 ([instalator Windows](https://www.postgresql.org/download/windows/); wybierz także
@@ -54,6 +54,14 @@ rzeczywistego użytkownika. Monitoring floty wymaga `DATA_SOURCE=postgres`; w tr
 demo API celowo zwraca informację o braku bazy, zamiast używać tablic przykładowych
 w przeglądarce.
 
+W trybie PostgreSQL zakończenie transportu jest domyślnie zablokowane bez
+autoryzatora. Dla lokalnego środowiska demonstracyjnego można jawnie ustawić
+`DEMO_COMPLETION_AUTH=true`; przy domyślnym `HOST=127.0.0.1` dopuszcza to wyłącznie
+lokalnego dyspozytora demonstracyjnego, nie administratora ani zdalnych klientów.
+Żądanie musi też pochodzić z tego samego originu. Ta opcja nie zastępuje logowania
+ani autoryzacji użytkowników w wdrożeniu współdzielonym/produkcyjnym — tam należy
+podłączyć zaufany `authorizeCompletion`, który zwraca principal z rolą `dispatcher`.
+
 ## Konfiguracja PostgreSQL w Windows
 
 ### 1. Utwórz bazę i użytkownika
@@ -83,117 +91,199 @@ notepad .env
 Jeżeli `.env` już istnieje, zachowaj jego ustawienia bazy i uzupełnij wyłącznie
 brakujące zmienne; nie nadpisuj istniejących danych logowania. Ustaw
 `DATA_SOURCE=postgres`, `DB_HOST=127.0.0.1`, `DB_PORT=5432`, nazwę istniejącej bazy,
-użytkownika i hasło. `.env` jest ignorowany przez Git; nie dodawaj go do repozytorium.
+użytkownika i hasło oraz `ORS_API_KEY` z panelu OpenRouteService. `.env` jest
+ignorowany przez Git; nie dodawaj go do repozytorium. Klucz jest używany wyłącznie
+przez backend i nigdy nie trafia do przeglądarki.
 
-### 3. Utwórz/zmigruj schemat
+### Wyznaczanie zapisanej trasy na żądanie
 
-Z katalogu głównego projektu wykonaj:
+Przed próbnym przeliczeniem ustaw `DB_NAME=outpost_test` w lokalnym `.env` i uruchom
+aplikację ponownie. Endpointy routingu korzystają z `DB_NAME` aplikacji, a nie z
+`TEST_DATABASE_URL`; upewnij się, że `outpost_test` ma przygotowany schemat ERD 005.
+Nie wywołuj operacji `confirm` przy `DB_NAME=outpost_db`.
+
+Obecna tabela ERD nie przechowuje wymiarów pojazdów ani dokładnych punktów załadunku
+i rozładunku. Backend zwraca adresy oraz końce dotychczasowej geometrii do weryfikacji;
+operator powinien wybrać dokładne lokalizacje przed wyznaczeniem nowej trasy. Geokodowanie
+zwraca kandydatów, ale nie zapisuje ich automatycznie.
+
+1. Pobierz kontekst zlecenia: `GET /api/routes/orders/TR-001/locations`.
+2. Dla każdej nazwy/adresu wywołaj `POST /api/routes/geocode` z JSON-em
+   `{"query":"Berlin, Germany"}` i wybierz właściwy wynik. Geokodowanie nie jest
+   ograniczone do Polski; opcjonalne `countryCode` przyjmuje kod ISO alpha-3,
+   np. `{"query":"Berlin","countryCode":"DEU"}`.
+3. Wyznacz podgląd: `POST /api/routes/orders/TR-001/preview` z wybranymi punktami
+   `{ "start": {"lat": 52.23, "lng": 21.01}, "destination": {"lat": 50.06, "lng": 19.94}, "confirmedLocations": true, "preference": "recommended" }`.
+   Parametr `preference` może mieć wartość `recommended` albo `shortest`; druga oznacza
+   optymalizację długości, nie czasu. Opcjonalne `restrictions` przyjmuje `length`,
+   `width`, `height` (metry), `weight`, `axleload` (tony) i `hazmat` (boolean). Wysyłaj
+   je tylko wtedy, gdy znane są rzeczywiste parametry konkretnej ciężarówki.
+4. Sprawdź podgląd, dystans, czas i lokalizacje, a dopiero potem wywołaj
+   `POST /api/routes/previews/{token}/confirm` z pustym obiektem JSON. Podgląd wygasa
+   po 10 minutach. Samo odświeżanie monitoringu, otwarcie widoku i kliknięcie pojazdu
+   nie wywołują usługi routingu.
+
+Wyznaczanie/zapis wymaga `DATA_SOURCE=postgres`, lokalnego połączenia i tego samego
+originu. Błędy usługi lub konflikty nie zmieniają zapisanej trasy. Zatwierdzenie
+zapisuje nowy wiersz `route` z tablicą punktów `{lat,lng}`, kilometrami i minutami
+oraz dezaktywuje poprzednią aktywną trasę w jednej transakcji. Poprzedni rekord
+pozostaje w bazie. Nie ma formularza routingu w zakładce monitoringu.
+
+ORS używa profilu `driving-hgv` i `vehicle_type: hgv`; wykorzystuje dostępne na mapie
+ograniczenia dla pojazdów ciężarowych. Wymiary z ERD nie są znane, więc aplikacja ich
+nie zgaduje. Obecne ograniczenia hostowanego Directions API obejmują 6 000 km i 50
+waypointów na trasę. Limity liczby żądań zależą od planu/klucza i należy je sprawdzić
+w bieżącym panelu HeiGIT; HTTP 429 jest obsługiwane bez automatycznych ponowień.
+Zasady dostawcy i licencję sprawdź przed produkcyjnym wdrożeniem:
+[Directions](https://giscience.github.io/openrouteservice/api-reference/endpoints/directions/),
+[opcje routingu HGV](https://giscience.github.io/openrouteservice/api-reference/endpoints/directions/routing-options),
+[geokoder](https://giscience.github.io/openrouteservice/api-reference/endpoints/geocoder/),
+[limity hostowanego API](https://giscience.github.io/openrouteservice/hosted-api-restrictions)
+i [API Playground / konto](https://openrouteservice.org/dev/#/api-docs) oraz
+[warunki usługi](https://openrouteservice.org/terms-of-service/).
+Host `api.openrouteservice.org` został zastąpiony przez `api.heigit.org`; obecne adresy
+to `https://api.heigit.org/openrouteservice/v2/directions/...` i
+`https://api.heigit.org/pelias/v1/search`, zgodnie z
+[oficjalnym komunikatem migracyjnym HeiGIT](https://ask.openrouteservice.org/t/deprecating-api-openrouteservice-org-in-favour-of-api-heigit-org/7912).
+Mapa zachowuje atrybucje OpenFreeMap, OpenMapTiles i OpenStreetMap; atrybucja
+OpenRouteService / HeiGIT jest również widoczna.
+
+### 3. Osobna baza testowa i migracja ERD
+
+Nie uruchamiaj migracji 005 na `outpost_db` w ramach testów ani uruchamiania aplikacji.
+Najpierw utwórz oddzielną bazę testową:
 
 ```powershell
-psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost -f src/database/schema.sql
-psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost -f src/database/migrations/003-complete-transport.sql
-psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost -f src/database/migrations/004-fleet-monitoring.sql
+createdb -h 127.0.0.1 -p 5432 -U outpost_user outpost_test
 ```
 
-Schemat i migracje są idempotentne i nie usuwają ani nie nadpisują istniejących
-rekordów. Migracja 003 dodaje status zakończenia. Migracja 004 tworzy tabele
+W katalogu głównym projektu przygotuj w `outpost_test` legacy schemat, na którym
+testowana będzie migracja:
+
+```powershell
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -v ON_ERROR_STOP=1 -f src/database/schema.sql
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -v ON_ERROR_STOP=1 -f src/database/migrations/003-complete-transport.sql
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -v ON_ERROR_STOP=1 -f src/database/migrations/004-fleet-monitoring.sql
+```
+
+Migracja 004 wprowadza pięć demonstracyjnych rekordów legacy do bazy testowej.
+**Nie kopiuj ani nie uruchamiaj jej ponownie na bazie produkcyjnej z własnymi danymi.**
+Ustaw `TEST_DATABASE_URL` w ignorowanym przez Git pliku `.env`, wskazując wyłącznie
+dedykowaną bazę `outpost_test` (nie umieszczaj connection stringa w logach ani
+repozytorium), po czym uruchom:
+
+```powershell
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -v ON_ERROR_STOP=1 -f src/database/migrations/005-erd-schema.sql
+npm.cmd test
+```
+
+Integracyjny test przed modyfikacją sprawdza, czy nazwa bazy zaczyna się od
+`outpost_test`, ponownie uruchamia 005 i weryfikuje zachowanie pięciu pojazdów,
+tras, GPS, statusów, decyzji i ETA. Konflikty migracji używają `DO NOTHING`, więc
+ponowne uruchomienie nie nadpisuje nowszych danych docelowych starymi. Stare tabele
+pozostają zachowane.
+
+Migracja 003 dodaje status zakończenia. Migracja 004 tworzy tabele
 `vehicles`, `vehicle_routes`, `vehicle_locations`, powiązania i pięć symulowanych
 pojazdów z pozycjami, prędkością, adresem i geometrią trasy. Dane są dodawane przez
 `ON CONFLICT DO NOTHING`. Wszystkie pojazdy demo są powiązane ze zleceniami
 `TR-001`–`TR-005`; migracja dodaje brakujące `TR-004` i `TR-005` bez zmiany rekordów,
 które już istnieją. Pozycje są symulowanymi zapisami bazy, nie danymi fizycznego GPS.
 
-W zakładce „Monitoring floty” API `GET /api/vehicles` łączy pozycję, trasę i aktualny
-status zlecenia z PostgreSQL. Tabela pokazuje też ocenę ETA z istniejącej logiki
+W zakładce „Monitorowanie tras” API `GET /api/vehicles` pobiera pozycję, trasę i aktualny
+status zlecenia z docelowych tabel ERD. Tabela pokazuje też ocenę ETA z istniejącej logiki
 FR-02. Pozycja starsza niż 30 sekund jest oznaczana jako nieaktualna; nie ma fizycznego
 odbiornika ani automatycznego generatora nowych pomiarów.
+
+Lista i liczniki są odświeżane bezpośrednio z tabeli `vehicle`. Pojazdy bez zlecenia
+pozostają w danych floty i liczniku, ale nie otrzymują znacznika na mapie aktywnych
+tras.
 
 W odpowiedzi `GET /api/delays` pole `status` zachowuje dotychczasowe znaczenie oceny
 ETA, a `transportStatus` opisuje wykonanie. Odpowiedź PATCH zakończenia zwraca
 dodatkowo `order.status=completed` i `order.delayStatus` dla oceny ETA.
 
-### Klucz Google Maps
+### Mapa Leaflet i OpenFreeMap
 
-1. W Google Cloud wybierz projekt, włącz billing i otwórz **APIs & Services → Library**.
-   Włącz wyłącznie **Maps JavaScript API** dla mapy przeglądarkowej.
-2. W **APIs & Services → Credentials** utwórz API key. Ustaw **Application
-   restrictions → Websites (HTTP referrers)** i dodaj
-   `http://localhost:3000/*` oraz `http://127.0.0.1:3000/*`. W **API restrictions**
-   ogranicz klucz do **Maps JavaScript API**. Jeśli używasz innego portu lub domeny,
-   dodaj dokładny referrer. Nie commituj klucza.
-3. W **Google Maps Platform → Map Management** utwórz [Map ID](https://developers.google.com/maps/documentation/javascript/map-ids/get-map-id)
-   (opcjonalnie wybierz styl mapy). Ustaw własny identyfikator jako
-   `GOOGLE_MAPS_MAP_ID`; bez niego aplikacja używa `DEMO_MAP_ID`, przeznaczonego do
-   testów.
-4. W lokalnym `.env` ustaw `GOOGLE_MAPS_API_KEY` i, jeśli masz własny, `GOOGLE_MAPS_MAP_ID`,
-   następnie uruchom ponownie aplikację z `DATA_SOURCE=postgres`.
+Widok „Monitorowanie tras” używa lokalnie serwowanego `leaflet@1.9.4` oraz
+`maplibre-gl` z integracją MapLibre GL Leaflet do wyświetlania kafelków wektorowych
+OpenFreeMap. Warstwa stylu jest granatowa, z przygaszonymi granicami i drogami oraz
+wyróżnieniem wybranej, zapisanej geometrii. Nie są używane filtry CSS na kafelkach
+rastrowych ani usługi routingu.
 
-Klucz przeglądarkowy będzie widoczny w żądaniu klienta, dlatego jego ograniczenia są
-obowiązkowe. Bez klucza lista pojazdów nadal działa, a mapa pokaże komunikat.
+Publiczna instancja OpenFreeMap nie wymaga klucza ani rejestracji, nie deklaruje limitu
+liczby żądań i dopuszcza użycie komercyjne, ale nie zapewnia SLA. Mapa wyświetla
+atrybucję OpenFreeMap, OpenMapTiles i OpenStreetMap. CSP zezwala na pobieranie stylu,
+kafelków i fontów wyłącznie z `tiles.openfreemap.org`; biblioteki JS są serwowane
+lokalnie. Szczegóły: [OpenFreeMap](https://openfreemap.org/) i
+[Quick Start](https://openfreemap.org/quick_start/).
 
-Widok korzysta z aktualnego [`AdvancedMarkerElement`](https://developers.google.com/maps/documentation/javascript/advanced-markers/migration)
-i biblioteki `marker`; wymaga Map ID. Domyślne `DEMO_MAP_ID` jest przeznaczone
-wyłącznie do testów. Mapa dopasowuje granice do pojazdów, aktualizuje istniejące
-znaczniki i wyświetla zapisane wielopunktowe geometrie.
-
-Ładowanie mapy wymaga włączonego billing i może być rozliczane za map loads
-(Dynamic Maps); nie dodajemy Places ani innych dodatkowych bibliotek. Przed użyciem
-sprawdź [bieżące zasady billing Maps JavaScript API](https://developers.google.com/maps/documentation/javascript/usage-and-billing)
-i skonfiguruj alerty budżetowe/limity.
-
-Bez klucza Maps nadal działa lista pojazdów; mapa pokazuje czytelny komunikat. Pozycje
-i geometrie tras są pobierane z PostgreSQL. Zapisane geometrie mają kilka punktów i są
-wyłącznie uproszczonymi liniami podglądowymi — nie przedstawiają dokładnej drogi.
-
-#### Opcjonalna trasa drogowa (Google Routes API)
-
-Domyślnie aplikacja nie wywołuje Google Routes API. Kliknięcie pojazdu pokazuje trasę
-zapisanych punktów. Dopiero jawne użycie przycisku „Wyznacz trasę po drogach” i
-potwierdzenie komunikatu uruchamia pojedyncze żądanie Routes API. Wynik jest
-wyświetlany w przeglądarce i nie jest zapisywany w PostgreSQL. Używa punktu początkowego,
-końcowego i pośrednich punktów zapisanych w `vehicle_routes`.
-
-Routes API wymaga osobnego włączenia **Routes API**, włączonego billing i osobnego
-klucza serwerowego `GOOGLE_ROUTES_API_KEY`. Nie używaj klucza przeglądarkowego do tego
-celu. Ogranicz klucz Routes do Routes API i adresu IP serwera, ustaw limity/alerty
-celu. W Google Cloud włącz **Routes API**, utwórz oddzielny klucz, ogranicz jego
-API do Routes i aplikację do IP wyjściowego serwera, następnie zapisz go jako
-`GOOGLE_ROUTES_API_KEY` w lokalnym `.env`. Ogranicz dzienny/na minutę quota i ustaw
-alert budżetowy; nie udostępniaj klucza klientowi. Żądanie używa podstawowego `DRIVE`
-bez danych ruchu i maksymalnie 10 punktów pośrednich. Google rozlicza Compute Routes
-według użytych funkcji i bieżącego cennika, a także wymaga billing nawet przy użyciu
-w ramach dostępnych progów bezpłatnych. Sprawdź aktualne [zasady użycia i rozliczeń Routes API](https://developers.google.com/maps/documentation/routes/usage-and-billing)
-przed włączeniem. Google wyznacza trasę samochodową, która może nie uwzględniać
-ograniczeń dla ciężarówek. Nie włączaj tej opcji, jeśli nie akceptujesz kosztu
-pojedynczego ręcznie zainicjowanego żądania.
+Znaczniki i tabela aktywnych tras pokazują wyłącznie pojazdy z jednym aktywnym
+zleceniem i zapisaną geometrią aktywnej trasy przypisaną do tego samego `order_id`.
+Marker jest identyfikowany przez klucz `vehicle_id`, a trasa łączona przez klucz
+`route.order_id`; identyfikatory legacy służą tylko do prezentacji. Kliknięcie
+znacznika podświetla trasę i szczegóły jego własnego pojazdu. Pojazdy bez zlecenia,
+zakończonego zlecenia lub geometrii pozostają w danych floty, lecz nie mają znacznika
+aktywnej trasy. Brak geometrii nie powoduje rysowania odcinka prostego ani ponownego
+wyznaczania trasy. GPS sprzed utworzenia bieżącego zlecenia oraz pomiar starszy niż
+30 sekund są oznaczane jako ostatnia znana pozycja; interfejs pokazuje czas pomiaru
+i nie traktuje go jako potwierdzenia położenia na nowej trasie.
 
 ### 4. Uruchom i sprawdź połączenie
 
+Po migracji testowej uruchom aplikację jawnie na `outpost_test`, nie na
+`outpost_db`:
+
 ```powershell
-node db_test.js
+$env:DB_NAME = "outpost_test"
 $env:DATA_SOURCE = "postgres"
-$env:DEMO_COMPLETION_AUTH = "true"
 npm.cmd start
 ```
 
-Domyślny host aplikacji to `127.0.0.1`, a port `3000`. Demonstracyjna autoryzacja
-umożliwia lokalne używanie historii bez logowania, ale nie rozpoznaje tożsamości
-użytkownika. Działa tylko dla połączeń loopback. Bez `DEMO_COMPLETION_AUTH=true`
-tryb PostgreSQL odmawia zakończenia transportu (HTTP 403). **Nie wystawiaj
-demonstracyjnej autoryzacji do sieci**; wdrożenie wymaga prawdziwego uwierzytelniania
-i serwerowego autoryzatora `authorizeCompletion`. `completed_by` pozostaje NULL,
-chyba że autoryzator przekazuje zaufany identyfikator.
+Wartości `DB_HOST`, `DB_PORT`, `DB_USER` i `DB_PASSWORD` pochodzą z lokalnego `.env`;
+nie wypisuj ich w terminalu ani logach. Domyślny host aplikacji to `127.0.0.1`, a port
+`3000`. Autoryzacja zakończenia transportu pozostaje aktywna; bez skonfigurowanego
+autoryzatora endpoint kończenia odpowiada HTTP 403. Integracyjny test używa wyłącznie
+testowego autoryzatora i nie zmienia konfiguracji bezpieczeństwa aplikacji.
 
-### 5. Sprawdź zapis w bazie
-
-Po zakończeniu zlecenia, np. `TR-001`, połącz się z bazą:
+### 5. Sprawdź dane w bazie testowej
 
 ```powershell
-psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost -c "SELECT id, status, completed_at, completed_by FROM transport_orders WHERE id = 'TR-001';"
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -c 'SELECT legacy_vehicle_id, registration_number FROM vehicle ORDER BY vehicle_id;'
+psql -h 127.0.0.1 -p 5432 -U outpost_user -d outpost_test -c 'SELECT legacy_order_id, status, eta, decision FROM "order" ORDER BY order_id;'
 ```
 
-Wynik powinien zawierać `completed` i czas `completed_at`. Odświeżenie aplikacji lub
-restart procesu w trybie PostgreSQL odczytuje ten sam stan z bazy.
+Uruchom aplikację na `outpost_test`, a następnie sprawdź `GET /api/vehicles` i
+`GET /api/delays`. Testy integracyjne w `npm.cmd test` dodatkowo potwierdzają update
+ETA, kończenie i spójność między tymi endpointami.
+
+Zakładka „Zlecenia” korzysta z `GET /api/orders` i `GET /api/orders/:id` do listy i
+szczegółów oraz z `GET /api/orders/options` do pobrania dostępnych pojazdów, kierowców
+i klientów. W trybie demo endpointy zwracają informację o wymaganym
+`DATA_SOURCE=postgres`; nie podstawiają przykładowych rekordów.
+
+Formularz pokazuje wszystkie pojazdy z bazy wraz ze stanem `Dostępny`, `Zajęty` albo
+`Nieaktywny`; zajęte i nieaktywne pozycje są widoczne, lecz wyłączone. Dostępność jest
+sprawdzana ponownie w transakcji przy tworzeniu, więc równoczesne żądania nie przypiszą
+jednego pojazdu do dwóch aktywnych zleceń.
+
+Geokoder preferuje lokalizacje w Polsce przez Pelias `focus.point`; to tylko
+priorytetyzacja wyników, nie filtr kraju. Propozycje zawierają miejscowość, region i kraj,
+a adresy zagraniczne nadal są dostępne. Formularz wymaga wybrania konkretnej propozycji,
+a następnie wyznacza podgląd ORS przez `POST /api/routes/new-orders/preview`.
+Podgląd nie tworzy tymczasowego zlecenia; token jest jednorazowy i wygasa po 10 minutach.
+`POST /api/orders` ponownie sprawdza jego powiązanie z wybranym pojazdem i punktami,
+a zlecenie, wpis historii statusu oraz geometria są zapisywane atomowo. Numer `TR-...`
+jest nadawany przez backend z blokadą transakcyjną. Bieżący ERD dopuszcza wyłącznie
+statusy `in_progress` i `completed`, dlatego nowe zlecenie otrzymuje `in_progress`;
+uwagi trafiają do opisu początkowego wpisu historii, ponieważ tabela nie ma kolumny
+`notes`.
+
+Przed ręcznym sprawdzeniem tworzenia ustaw w lokalnym `.env` `DB_NAME=outpost_test`,
+`DATA_SOURCE=postgres` i poprawny `ORS_API_KEY`, a następnie uruchom aplikację i użyj
+zakładki „Zlecenia”. Nie uruchamiaj testowego zapisu przy `DB_NAME=outpost_db`.
+Podgląd routingu wykonuje żądanie ORS dopiero po kliknięciu użytkownika; nie jest
+uruchamiany przez odświeżanie listy ani monitoringu.
 
 ## Testy
 
@@ -205,17 +295,18 @@ node db_test.js
 Zestaw testów obejmuje logikę FR-02, HTTP i UI, konflikt współbieżny, status i czas
 zakończenia, uprawnienia, błędne żądania oraz błąd bazy. Testy integracyjne PostgreSQL
 są pomijane, jeżeli `TEST_DATABASE_URL` nie jest ustawiony. Aby je
-uruchomić, dodaj do lokalnego `.env` adres testowej bazy (po wykonaniu schematu i
-migracji), np. `TEST_DATABASE_URL=postgresql://outpost_user:<hasło-URL-encoded>@127.0.0.1:5432/outpost`,
-a następnie ponownie uruchom `npm.cmd test`. Test tworzy i usuwa wyłącznie rekord o
-losowym identyfikatorze `IT-*`.
+uruchomić, ustaw `TEST_DATABASE_URL` w lokalnym `.env` na wcześniej przygotowaną
+bazę `outpost_test`, a następnie ponownie uruchom `npm.cmd test`. Test zapisuje
+wyłącznie rekordy o losowych identyfikatorach `IT-*` i usuwa tylko te rekordy.
 
-Testy floty sprawdzają API przez atrapę adaptera PostgreSQL i UI przez atrapę Google
-Maps, w tym Advanced Markers, odświeżanie bez ponownego tworzenia mapy, brak klucza
-oraz jawne wywołanie Routes API. Weryfikacja rzeczywistej migracji wymaga PostgreSQL;
-mapa w przeglądarce wymaga prawidłowego klucza i Map ID. Opcjonalne trasy drogowe
-wymagają osobnego klucza Routes API i włączonego billing; nie są testowane przez
-automatyczne testy i nie są wywoływane podczas zwykłego pobrania floty.
+Testy floty sprawdzają adapter PostgreSQL, świeżość GPS, aktywny endpoint pojazdów,
+wybór wiersza i pojazdu, zapisane geometrie, lokalne zasoby MapLibre/Leaflet oraz CSP.
+Testy zleceń obejmują powiązania ERD, formularz, walidację, numerację, powiązanie
+podglądu z lokalizacjami i pojazdem oraz transakcyjny zapis z atrapą PostgreSQL.
+Integracyjne testy zapisu do bazy wykonuj wyłącznie z `TEST_DATABASE_URL` wskazującym
+dedykowaną bazę `outpost_test`.
+Test integracyjny wymaga osobnej bazy `outpost_test` i jest pomijany bez
+`TEST_DATABASE_URL`.
 
 ## Dokumentacja
 

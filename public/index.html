@@ -1,40 +1,135 @@
 <!doctype html>
 <html lang="pl">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/style.css"><script src="/leaflet/leaflet.js" defer></script><script src="/fleet.js" defer></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/maplibre/maplibre-gl.css"><link rel="stylesheet" href="/style.css"><script src="/leaflet/leaflet.js" defer></script><script src="/orders.js" defer></script><script src="/fleet.js" defer></script><script type="module" src="/fleet-map.js"></script><script src="/app.js" defer></script></head>
 <body>
 <aside class="sidebar" aria-label="Panel nawigacji">
   <div class="brand"><span class="brand-symbol" aria-hidden="true">◈</span><div><strong>OUTPOST</strong><small>TRANS-LOGIC</small></div></div>
   <p class="menu-label">OBSZAR OPERACYJNY</p>
-  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="/" aria-current="page">Monitorowanie tras</a><span>Zlecenia</span><span>Zgłoszenia</span><span>Raporty i Koszty</span><span>Ustawienia</span></nav>
+  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="#monitoring" aria-current="page">Monitorowanie tras</a><a id="orders-tab" href="#orders">Zlecenia</a><span>Zgłoszenia</span><span>Raporty i Koszty</span><span>Ustawienia</span></nav>
   <div class="profile"><span class="avatar" aria-hidden="true">JK</span><div><strong>Jan Kowalski</strong><small>Dyspozytor · profil demo</small></div></div>
 </aside>
 <div class="workspace"><header><span>Panel dyspozytora <span class="breadcrumb-separator">›</span> <strong id="page-title">Monitorowanie tras</strong></span><button id="open-notifications" class="notifications-link" type="button" aria-haspopup="dialog">Powiadomienia <span id="notification-count">0</span></button></header><main>
-<div id="delays-view">
-<p class="eyebrow">MONITOROWANIE TRAS</p>
-<h1>Ryzyko opóźnień</h1><p>Sprawdź opóźnienia, podejmij decyzję lub zaktualizuj przewidywany czas przyjazdu.</p>
-<div class="page-actions"><button id="refresh" class="secondary" type="button">Odśwież dane</button></div>
-<p id="success" role="status" aria-live="polite"></p><p id="error" role="alert"></p><section aria-labelledby="alerts-title"><h2 id="alerts-title">Dostawy wymagające uwagi</h2><div id="alerts" aria-live="polite"></div></section>
-<section aria-labelledby="orders-title"><h2 id="orders-title">Zlecenia</h2><div class="scroll"><table><thead><tr><th>Zlecenie / trasa</th><th>Planowana dostawa</th><th>ETA</th><th>Ocena / decyzja</th><th>Status transportu</th><th>Akcje</th></tr></thead><tbody id="orders"></tbody></table></div></section>
 <section id="fleet-view" aria-labelledby="fleet-heading">
-  <p class="eyebrow">MONITOROWANIE TRANSPORTÓW</p>
-  <h1 id="fleet-heading">Flota i aktywne trasy</h1>
-  <p>Mapa, bieżące pozycje pojazdów i planowane geometrie tras.</p>
-  <div class="page-actions"><span id="fleet-count" aria-live="polite"></span><span id="active-transports" aria-live="polite"></span><span id="unassigned-vehicles" aria-live="polite"></span><button id="fleet-refresh" class="secondary" type="button">Odśwież pozycje</button></div>
-  <p id="fleet-error" role="alert"></p>
-  <div class="fleet-layout">
-    <div class="fleet-sidebar">
-      <section aria-labelledby="fleet-list-title"><h2 id="fleet-list-title">Pojazdy i bieżące zlecenia</h2><div id="fleet-vehicles" class="fleet-vehicle-list" aria-live="polite"></div></section>
-      <section id="fleet-details" aria-labelledby="fleet-details-title" hidden><h2 id="fleet-details-title">Szczegóły pojazdu</h2><div id="fleet-details-content"></div></section>
+  <div class="fleet-heading">
+    <div>
+      <p class="eyebrow">OBSZAR OPERACYJNY</p>
+      <h1 id="fleet-heading">Monitorowanie tras</h1>
+      <p>Bieżąca lokalizacja floty i kontrola realizacji dostaw</p>
     </div>
-    <div class="fleet-map-panel">
-      <div class="fleet-map-toolbar"><p id="fleet-map-status" role="status" aria-live="polite"></p><button id="fleet-show-all" class="secondary" type="button">Wszystkie pojazdy</button></div>
-      <div id="fleet-map" class="fleet-map" role="application" aria-label="Mapa pojazdów i tras"></div>
+    <div class="fleet-summary">
+      <span id="active-transports" class="fleet-active-count" aria-live="polite">Aktywne transporty: —</span>
+      <span id="fleet-count" class="fleet-summary-muted" aria-live="polite">Pojazdy: —</span>
+      <span id="unassigned-vehicles" class="fleet-summary-muted" aria-live="polite">Bez zlecenia: —</span>
+      <button id="refresh" class="secondary fleet-refresh" type="button">Odśwież dane</button>
     </div>
   </div>
+  <p id="success" role="status" aria-live="polite"></p><p id="error" role="alert"></p><p id="fleet-error" role="alert"></p>
+  <div class="fleet-map-panel">
+    <div id="fleet-map" class="fleet-map" role="application" aria-label="Mapa pozycji pojazdów i zapisanych tras"></div>
+    <div class="fleet-map-toolbar">
+      <p id="fleet-map-status" role="status" aria-live="polite">Ładowanie mapy…</p>
+      <button id="fleet-show-all" class="secondary" type="button">Wszystkie pojazdy</button>
+    </div>
+    <section id="fleet-details" class="fleet-details-overlay" aria-labelledby="fleet-details-title" hidden>
+      <div class="fleet-details-heading">
+        <h2 id="fleet-details-title">Szczegóły transportu</h2>
+        <button id="fleet-details-close" class="fleet-details-close" type="button" aria-label="Zamknij szczegóły">×</button>
+      </div>
+      <div id="fleet-details-content"></div>
+    </section>
+  </div>
+  <section class="fleet-routes-section" aria-labelledby="fleet-routes-title">
+    <div class="fleet-routes-heading">
+      <div><h2 id="fleet-routes-title">Aktywne trasy</h2><p>Transporty i zapisane przebiegi zleceń</p></div>
+      <span id="fleet-route-count" class="fleet-summary-muted" aria-live="polite"></span>
+    </div>
+    <div class="scroll fleet-routes-scroll">
+      <table class="fleet-routes-table">
+        <thead><tr><th>Zlecenie</th><th>Trasa</th><th>Kierowca</th><th>Pojazd</th><th>Status</th><th>ETA</th><th>Akcje</th></tr></thead>
+        <tbody id="fleet-routes" aria-live="polite"></tbody>
+      </table>
+    </div>
+  </section>
 </section>
-</div>
+<section id="orders-view" class="orders-page" aria-labelledby="orders-heading" hidden>
+  <div class="orders-heading">
+    <div><p class="eyebrow">OBSZAR OPERACYJNY</p><h1 id="orders-heading">Zlecenia transportowe</h1><p>Przegląd transportów zapisanych w systemie</p></div>
+    <div class="orders-heading-actions"><button id="orders-refresh" class="secondary" type="button">Odśwież</button><button id="order-add" type="button">Dodaj zlecenie</button></div>
+  </div>
+  <p id="orders-error" class="orders-error" role="alert"></p>
+  <p id="orders-success" class="orders-success" role="status" aria-live="polite"></p>
+  <p id="orders-empty-source" class="orders-source-note" role="status" hidden></p>
+  <div class="orders-stats" aria-label="Podsumowanie zleceń">
+    <article class="orders-stat"><span>Wszystkie</span><strong id="orders-stat-all">—</strong></article>
+    <article class="orders-stat"><span>W realizacji</span><strong id="orders-stat-progress">—</strong></article>
+    <article class="orders-stat"><span>Zakończone</span><strong id="orders-stat-completed">—</strong></article>
+  </div>
+  <div class="orders-controls">
+    <label for="orders-search">Numer zlecenia</label><input id="orders-search" type="search" placeholder="Szukaj po numerze" autocomplete="off">
+    <label for="orders-status-filter">Status</label><select id="orders-status-filter"><option value="all">Wszystkie statusy</option><option value="in_progress">W realizacji</option><option value="completed">Zakończone</option></select>
+    <span id="orders-result-count" class="orders-result-count" aria-live="polite"></span>
+  </div>
+  <div class="scroll orders-table-scroll">
+    <table class="orders-table">
+      <thead><tr><th>Zlecenie</th><th>Załadunek</th><th>Rozładunek</th><th>Pojazd</th><th>Status</th><th>Planowana dostawa</th><th>ETA</th><th>Akcje</th></tr></thead>
+      <tbody id="orders-table-body" aria-live="polite"></tbody>
+    </table>
+  </div>
+</section>
+<details id="delays-view" class="fleet-operations">
+  <summary>Opóźnienia i zarządzanie zleceniami</summary>
+  <div class="fleet-operations-content">
+    <p class="eyebrow">OBSŁUGA ZLECEŃ</p>
+    <h2>Ryzyko opóźnień</h2><p>Sprawdź opóźnienia, podejmij decyzję lub zaktualizuj przewidywany czas przyjazdu.</p>
+    <section aria-labelledby="alerts-title"><h3 id="alerts-title">Dostawy wymagające uwagi</h3><div id="alerts" aria-live="polite"></div></section>
+    <section aria-labelledby="orders-title"><h3 id="orders-title">Zlecenia</h3><div class="scroll"><table><thead><tr><th>Zlecenie / trasa</th><th>Planowana dostawa</th><th>ETA</th><th>Ocena / decyzja</th><th>Status transportu</th><th>Akcje</th></tr></thead><tbody id="orders"></tbody></table></div></section>
+  </div>
+</details>
 <dialog id="notifications" aria-labelledby="notifications-title"><h2 id="notifications-title">Powiadomienia</h2><div id="notification-list"></div><form method="dialog"><button class="secondary">Zamknij</button></form></dialog>
 <dialog id="details" aria-labelledby="detail-title"><h2 id="detail-title">Szczegóły opóźnienia</h2><dl id="detail-content"></dl><p id="detail-error" role="alert"></p><div id="detail-actions" class="card-actions"></div><form method="dialog"><button>Zamknij</button></form></dialog>
 <dialog id="eta-dialog" aria-labelledby="eta-title"><h2 id="eta-title">Zmień czas przyjazdu</h2><p id="eta-order"></p><form id="eta-form"><label for="eta-input">Nowy przewidywany przyjazd (ETA)</label><input id="eta-input" type="datetime-local" required><p id="eta-error" role="alert"></p><div class="card-actions"><button type="submit">Zapisz czas</button><button id="eta-cancel" class="secondary" type="button">Anuluj</button></div></form></dialog>
 <dialog id="complete-dialog" aria-labelledby="complete-title"><h2 id="complete-title">Potwierdź zakończenie</h2><p id="complete-confirmation"></p><p id="complete-error" role="alert"></p><div class="card-actions"><button id="complete-confirm" type="button">Potwierdź zakończenie</button><button id="complete-cancel" class="secondary" type="button">Anuluj</button></div></dialog>
+<dialog id="order-create-dialog" class="order-create-dialog" aria-labelledby="order-create-title">
+  <div class="order-create-dialog-heading"><div><p class="eyebrow">NOWY TRANSPORT</p><h2 id="order-create-title">Dodaj zlecenie</h2></div><button id="order-create-close" class="secondary" type="button" aria-label="Zamknij formularz">×</button></div>
+  <p class="order-create-note">Numer zostanie nadany automatycznie. Zgodnie z aktualnym ERD status początkowy to „W realizacji”.</p>
+  <p id="order-create-error" class="orders-error" role="alert"></p>
+  <form id="order-create-form" novalidate>
+    <div class="order-create-grid">
+      <label for="order-vehicle">Pojazd <select id="order-vehicle" required><option value="">Ładowanie pojazdów…</option></select><small id="order-vehicle-status" class="order-vehicle-status" role="status" aria-live="polite"></small></label>
+      <label for="order-driver">Kierowca (opcjonalnie) <select id="order-driver"><option value="">Bez przypisanego kierowcy</option></select></label>
+      <label for="order-client">Klient (opcjonalnie) <select id="order-client"><option value="">Bez przypisanego klienta</option></select></label>
+      <label for="order-planned-at">Planowany termin dostawy <input id="order-planned-at" type="datetime-local" required></label>
+    </div>
+    <div class="order-location-grid">
+      <fieldset class="order-location-field">
+        <legend>Miejsce załadunku</legend>
+        <label for="order-pickup-query">Adres lub miejscowość</label>
+        <div class="order-geocode-controls"><input id="order-pickup-query" type="search" maxlength="200" autocomplete="off" placeholder="Wpisz adres w Europie"><button id="order-pickup-search" class="secondary" type="button">Szukaj</button></div>
+        <div id="order-pickup-candidates" class="order-geocode-candidates" role="listbox" aria-label="Propozycje miejsca załadunku"></div>
+        <p id="order-pickup-selected" class="order-selected-location" aria-live="polite">Nie wybrano lokalizacji.</p>
+      </fieldset>
+      <fieldset class="order-location-field">
+        <legend>Miejsce rozładunku</legend>
+        <label for="order-delivery-query">Adres lub miejscowość</label>
+        <div class="order-geocode-controls"><input id="order-delivery-query" type="search" maxlength="200" autocomplete="off" placeholder="Wpisz adres w Europie"><button id="order-delivery-search" class="secondary" type="button">Szukaj</button></div>
+        <div id="order-delivery-candidates" class="order-geocode-candidates" role="listbox" aria-label="Propozycje miejsca rozładunku"></div>
+        <p id="order-delivery-selected" class="order-selected-location" aria-live="polite">Nie wybrano lokalizacji.</p>
+      </fieldset>
+    </div>
+    <div class="order-create-grid order-create-secondary-fields">
+      <label for="order-route-preference">Kryterium trasy <select id="order-route-preference"><option value="recommended">Zalecana dla ciężarówki</option><option value="shortest">Najkrótsza</option></select></label>
+      <label for="order-notes">Uwagi (opcjonalnie) <textarea id="order-notes" maxlength="2000" rows="3" placeholder="Uwagi zostaną zapisane w historii zlecenia"></textarea></label>
+    </div>
+    <p class="order-initial-status">Status początkowy: <strong>W realizacji</strong></p>
+    <div class="order-create-actions"><button id="order-preview-route" type="button" disabled>Wyznacz podgląd trasy</button><button id="order-create-submit" type="button" disabled>Utwórz zlecenie</button><button id="order-create-cancel" class="secondary" type="button">Anuluj</button></div>
+    <p id="order-route-status" class="order-route-status" role="status" aria-live="polite"></p>
+    <div id="order-route-preview" class="order-route-preview" hidden>
+      <div class="order-route-metrics"><span>Dystans <strong id="order-route-distance"></strong></span><span>Szacowany czas <strong id="order-route-duration"></strong></span></div>
+      <div id="order-route-preview-map" class="order-route-preview-map" role="application" aria-label="Podgląd rzeczywistej trasy drogowej"></div>
+      <p id="order-route-map-status" class="order-route-status" role="status" aria-live="polite"></p>
+      <p class="order-map-attribution">Mapa: OpenFreeMap · OpenMapTiles · OpenStreetMap contributors. Przebieg: OpenRouteService / HeiGIT.</p>
+    </div>
+  </form>
+</dialog>
+<dialog id="order-details-dialog" aria-labelledby="order-details-title"><h2 id="order-details-title">Szczegóły zlecenia</h2><dl id="order-detail-fields" class="order-detail-fields"></dl><h3 class="order-history-heading">Historia statusów</h3><ol id="order-status-history" class="order-status-history"></ol><p id="order-detail-error" class="orders-error" role="alert"></p><div id="order-detail-actions" class="card-actions"></div><form method="dialog"><button class="secondary">Zamknij</button></form></dialog>
 </main></div></body></html>

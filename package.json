@@ -27,8 +27,10 @@
     "prettier": "^3.9.10"
   },
   "dependencies": {
+    "@maplibre/maplibre-gl-leaflet": "^0.1.4",
     "dotenv": "^18.0.9",
     "leaflet": "^1.9.4",
+    "maplibre-gl": "^6.20.0",
     "pg": "^8.23.1"
   },
   "engines": {

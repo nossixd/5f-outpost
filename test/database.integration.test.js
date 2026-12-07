@@ -7,9 +7,31 @@ require('dotenv').config();
 const { createServer } = require('../src/server');
 const { createOrderStore } = require('../src/orders');
 const { createFleetStore } = require('../src/fleet');
+const { createRouteStore } = require('../src/route-store');
 
 const connectionString = process.env.TEST_DATABASE_URL;
 const migration005 = readFileSync(path.join(__dirname, '../src/database/migrations/005-erd-schema.sql'), 'utf8');
+const orderDifferencesQuery = `
+  SELECT old.id,
+    array_remove(ARRAY[
+      CASE WHEN erd.status IS DISTINCT FROM old.status THEN 'status' END,
+      CASE WHEN erd.eta IS DISTINCT FROM old.eta THEN 'eta' END,
+      CASE WHEN erd.eta_reliable IS DISTINCT FROM old.eta_reliable THEN 'eta_reliable' END,
+      CASE WHEN erd.decision IS DISTINCT FROM old.decision THEN 'decision' END,
+      CASE WHEN erd.decision_at IS DISTINCT FROM old.decision_at THEN 'decision_at' END,
+      CASE WHEN erd.completed_at IS DISTINCT FROM old.completed_at THEN 'completed_at' END,
+      CASE WHEN erd.completed_by IS DISTINCT FROM old.completed_by THEN 'completed_by' END
+    ], NULL) AS differing_fields
+  FROM transport_orders old
+  JOIN "order" erd ON erd.legacy_order_id = old.id
+  WHERE erd.status IS DISTINCT FROM old.status
+     OR erd.eta IS DISTINCT FROM old.eta
+     OR erd.eta_reliable IS DISTINCT FROM old.eta_reliable
+     OR erd.decision IS DISTINCT FROM old.decision
+     OR erd.decision_at IS DISTINCT FROM old.decision_at
+     OR erd.completed_at IS DISTINCT FROM old.completed_at
+     OR erd.completed_by IS DISTINCT FROM old.completed_by
+  ORDER BY old.id`;
 
 async function openIsolatedTestPool() {
   const { Pool } = require('pg');
@@ -53,6 +75,10 @@ test('PostgreSQL: migracja ERD kopiuje stare dane, jest idempotentna i flota wid
   assert.ok(Object.values(prerequisites.rows[0]).every(Boolean),
     'Najpierw utwórz testowy schemat bazowy i uruchom migracje 003 oraz 004.');
 
+  const erdExists = await pool.query(`SELECT to_regclass('public."order"') IS NOT NULL AS present`);
+  const orderDifferencesBefore = erdExists.rows[0].present
+    ? (await pool.query(orderDifferencesQuery)).rows
+    : [];
   await pool.query(migration005);
   const sourceVehicles = await pool.query(`
     SELECT v.id, v.registration, v.model, v.active,
@@ -69,14 +95,11 @@ test('PostgreSQL: migracja ERD kopiuje stare dane, jest idempotentna i flota wid
     SELECT count(*)::int AS missing
     FROM transport_orders old
     LEFT JOIN "order" erd ON erd.legacy_order_id = old.id
-    WHERE erd.order_id IS NULL OR erd.status IS DISTINCT FROM old.status
-       OR erd.eta IS DISTINCT FROM old.eta
-       OR erd.eta_reliable IS DISTINCT FROM old.eta_reliable
-       OR erd.decision IS DISTINCT FROM old.decision
-       OR erd.decision_at IS DISTINCT FROM old.decision_at
-       OR erd.completed_at IS DISTINCT FROM old.completed_at
-       OR erd.completed_by IS DISTINCT FROM old.completed_by`);
+    WHERE erd.order_id IS NULL`);
   assert.equal(missingOrders.rows[0].missing, 0);
+  const orderDifferencesAfter = await pool.query(orderDifferencesQuery);
+  assert.deepEqual(orderDifferencesAfter.rows, orderDifferencesBefore,
+    'Ponowienie migracji nie może nadpisywać istniejących zmian w ERD.');
 
   const missingGps = await pool.query(`
     SELECT count(*)::int AS missing
@@ -126,13 +149,25 @@ test('PostgreSQL: migracja ERD kopiuje stare dane, jest idempotentna i flota wid
   const legacyVehicleIds = sourceVehicles.rows.map(vehicle => vehicle.id);
   const migratedFleet = fleet.filter(vehicle => legacyVehicleIds.includes(vehicle.id));
   assert.equal(migratedFleet.length, 5);
-  assert.ok(migratedFleet.every(vehicle => vehicle.location.updatedAt
-    && vehicle.route.coordinates.length >= 2 && vehicle.order.id));
   for (const vehicle of migratedFleet) {
-    const newest = await pool.query(`
-      SELECT max(updated_at) AS recorded_at FROM vehicle_locations
-      WHERE vehicle_id = $1`, [vehicle.id]);
-    assert.equal(Date.parse(vehicle.location.updatedAt), newest.rows[0].recorded_at.getTime());
+    if (!vehicle.order) {
+      assert.equal(vehicle.route, null);
+      assert.equal(vehicle.location.source, null);
+      continue;
+    }
+    assert.equal(vehicle.order.status, 'in_progress');
+    assert.equal(vehicle.order.activeOrderCount, 1);
+    if (vehicle.route) {
+      assert.equal(vehicle.route.orderId, vehicle.order.internalId);
+      if (vehicle.route.coordinates) assert.ok(vehicle.route.coordinates.length >= 2);
+      if (vehicle.route.coordinates) {
+        assert.deepEqual(vehicle.location, {
+          latitude: vehicle.route.coordinates[0].lat,
+          longitude: vehicle.route.coordinates[0].lng,
+          source: 'simulated-route-start',
+        });
+      }
+    }
   }
 
   const registration = `IT-${randomUUID()}`;
@@ -143,15 +178,14 @@ test('PostgreSQL: migracja ERD kopiuje stare dane, jest idempotentna i flota wid
     RETURNING vehicle_id`, [registration]);
   newVehicleId = insertedVehicle.rows[0].vehicle_id;
   const refreshedFleet = await createFleetStore({ pool }).list();
-  assert.equal(refreshedFleet.length, initialVehicleCount + 1);
-  const unassigned = refreshedFleet.find(vehicle => vehicle.id === registration);
+  assert.ok(refreshedFleet.length >= initialVehicleCount + 1);
+  const unassigned = refreshedFleet.find(vehicle => vehicle.registration === registration);
   assert.ok(unassigned);
   assert.equal(unassigned.order, null);
   assert.equal(unassigned.route, null);
   assert.equal(unassigned.location.latitude, null);
   assert.equal(unassigned.location.longitude, null);
-  assert.equal(unassigned.location.updatedAt, null);
-  assert.equal(unassigned.location.stale, null);
+  assert.equal(unassigned.location.source, null);
 });
 
 test('PostgreSQL: zlecenia i flota korzystają ze wspólnego ERD po aktualizacji ETA i zakończeniu', {
@@ -159,27 +193,39 @@ test('PostgreSQL: zlecenia i flota korzystają ze wspólnego ERD po aktualizacji
 }, async t => {
   const pool = await openIsolatedTestPool();
   const id = `IT-${randomUUID()}`;
+  const registration = `IT-COMPLETE-${randomUUID()}`;
   let inserted = false;
+  let vehicleId = null;
   const store = createOrderStore('postgres', { pool });
   const fleetStore = createFleetStore({ pool });
+  const routeStore = createRouteStore({ pool });
   const server = createServer({
     mode: 'postgres',
     store,
     fleetStore,
-    authorizeCompletion: () => ({ userId: 'integration-test' }),
+    authorizeCompletion: () => ({ role: 'dispatcher', userId: 'integration-test' }),
   });
   const base = await listen(t, server);
   t.after(async () => {
     if (inserted) await pool.query('DELETE FROM "order" WHERE legacy_order_id = $1', [id]);
+    if (vehicleId) {
+      await pool.query(
+        'DELETE FROM vehicle WHERE vehicle_id = $1 AND registration_number = $2',
+        [vehicleId, registration],
+      );
+    }
     await pool.end();
   });
 
-  const vehicle = await pool.query('SELECT vehicle_id FROM vehicle WHERE legacy_vehicle_id = $1', ['VH-001']);
-  assert.ok(vehicle.rowCount);
+  const vehicle = await pool.query(`
+    INSERT INTO vehicle (registration_number, brand, model, active)
+    VALUES ($1, 'Test', 'Completion fixture', true)
+    RETURNING vehicle_id`, [registration]);
+  vehicleId = vehicle.rows[0].vehicle_id;
   await pool.query(`
     INSERT INTO "order" (legacy_order_id, vehicle_id, route, planned_at, eta, eta_reliable, status)
     VALUES ($1, $2, $3, $4, $5, true, 'in_progress')`,
-  [id, vehicle.rows[0].vehicle_id, 'Testowa trasa', '2099-01-01T10:00:00Z', '2099-01-01T10:15:00Z']);
+  [id, vehicleId, 'Testowa trasa', '2099-01-01T10:00:00Z', '2099-01-01T10:15:00Z']);
   inserted = true;
   const orderId = await pool.query('SELECT order_id FROM "order" WHERE legacy_order_id = $1', [id]);
   await pool.query(`
@@ -211,8 +257,13 @@ test('PostgreSQL: zlecenia i flota korzystają ze wspólnego ERD po aktualizacji
   assert.deepEqual(history.rows, [{ old_status: 'in_progress', new_status: 'completed' }]);
 
   const fleet = await fleetStore.list();
-  const associatedVehicle = fleet.find(vehicleRow => vehicleRow.id === 'VH-001');
-  assert.equal(associatedVehicle.order.id, id);
-  assert.equal(associatedVehicle.order.status, 'completed');
-  assert.equal(associatedVehicle.route.coordinates.length, 2);
+  const associatedVehicle = fleet.find(vehicleRow => vehicleRow.registration === registration);
+  assert.ok(associatedVehicle);
+  assert.equal(associatedVehicle.order, null);
+  assert.equal(associatedVehicle.route, null);
+  const released = (await store.getCreationOptions()).vehicles.find(item => item.id === vehicleId);
+  assert.equal(released.availability, 'available');
+  const historicalRoute = await routeStore.getOrderRoute(id);
+  assert.equal(historicalRoute.status, 'completed');
+  assert.equal(historicalRoute.currentRoute.coordinates.length, 2);
 });

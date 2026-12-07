@@ -137,7 +137,12 @@ async function save(id, command) {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     closeDialogs(); render(data); refreshFleet();
-    if (isCompletion) byId('success').textContent = `Transport ${id} zakończono${data.order?.completedAt ? `: ${date(data.order.completedAt)}` : '.'}`;
+    if (isCompletion) {
+      byId('success').textContent = `Transport ${id} zakończono${data.order?.completedAt ? `: ${date(data.order.completedAt)}` : '.'}`;
+      if (typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('outpost-order-completed', { detail: { orderId: id } }));
+      }
+    }
   } catch (error) {
     const message = error.message || 'Nie udało się zapisać zmiany. Spróbuj ponownie.';
     byId('error').textContent = message; byId('eta-error').textContent = message; byId('detail-error').textContent = message; byId('complete-error').textContent = message;

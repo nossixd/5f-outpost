@@ -33,7 +33,7 @@ test('FR-01: zakończenie zapisuje status i czas, odczyt zachowuje je, ponowieni
   assert.equal(order.transportStatus, 'completed');
   assert.equal(order.status, 'completed');
   assert.equal(order.delayStatus, 'at_risk');
-  assert.equal(order.completedBy, null);
+  assert.equal(order.completedBy, 'Dyspozytor demonstracyjny');
   assert.ok(Number.isFinite(Date.parse(order.completedAt)));
 
   const refreshed = await (await fetch(`${base}/api/delays`)).json();
@@ -71,6 +71,17 @@ test('FR-01: nieznane zlecenie, nieprawidłowe żądanie i brak uprawnienia', as
 
   const postgresDenied = await listeningServer(t, { mode: 'postgres' });
   assert.equal((await completionRequest(postgresDenied, 'TR-001')).status, 403);
+
+  const wrongRole = await listeningServer(t, {
+    authorizeCompletion: () => ({ role: 'driver', userId: 'unprivileged-user' }),
+  });
+  assert.equal((await completionRequest(wrongRole, 'TR-001')).status, 403);
+
+  const wrongOrigin = await listeningServer(t);
+  assert.equal((await completionRequest(wrongOrigin, 'TR-001', {}, {
+    'Content-Type': 'application/json',
+    Origin: 'https://attacker.example',
+  })).status, 403);
 });
 
 function mockPostgresPool() {
@@ -105,7 +116,7 @@ test('FR-01: adapter PostgreSQL używa warunkowego parametryzowanego zapisu i od
   const options = {
     mode: 'postgres',
     store: createOrderStore('postgres', { pool }),
-    authorizeCompletion: () => ({ userId: 'trusted-user' }),
+    authorizeCompletion: () => ({ role: 'dispatcher', userId: 'trusted-user' }),
   };
   const base = await listeningServer(t, options);
   const response = await completionRequest(base, 'PG-1');
@@ -117,7 +128,8 @@ test('FR-01: adapter PostgreSQL używa warunkowego parametryzowanego zapisu i od
   assert.ok(order.completedAt);
   const write = pool.queries.find(query => query.sql.includes("SET status = 'completed'"));
   assert.match(write.sql, /WHERE \(legacy_order_id = \$1 OR \(legacy_order_id IS NULL AND order_id::text = \$1\)\) AND status = 'in_progress'/);
-  assert.deepEqual(write.values, ['PG-1', 'trusted-user']);
+  assert.deepEqual(write.values, ['PG-1', 'trusted-user', null]);
+  assert.match(write.sql, /INSERT INTO order_status_history[\s\S]*changed_by/);
 
   const restartedStore = createOrderStore('postgres', { pool });
   const restored = await restartedStore.list();
@@ -130,9 +142,27 @@ test('FR-01: błąd PostgreSQL zwraca 503 bez szczegółów połączenia', async
   const base = await listeningServer(t, {
     mode: 'postgres',
     store: createOrderStore('postgres', { pool }),
-    authorizeCompletion: () => ({ userId: 'trusted-user' }),
+    authorizeCompletion: () => ({ role: 'dispatcher', userId: 'trusted-user' }),
   });
   const response = await completionRequest(base, 'PG-1');
   assert.equal(response.status, 503);
   assert.equal((await response.text()).includes('tajny szczegół połączenia'), false);
+});
+
+test('FR-01: PostgreSQL opcjonalnie dopuszcza wyłącznie lokalnego dyspozytora demonstracyjnego', async t => {
+  const previous = process.env.DEMO_COMPLETION_AUTH;
+  process.env.DEMO_COMPLETION_AUTH = 'true';
+  try {
+    const base = await listeningServer(t, {
+      mode: 'postgres',
+      store: createOrderStore('demo'),
+    });
+    const response = await completionRequest(base, 'TR-001');
+    assert.equal(response.status, 200);
+    const { order } = await response.json();
+    assert.equal(order.completedBy, 'Dyspozytor demonstracyjny');
+  } finally {
+    if (previous === undefined) delete process.env.DEMO_COMPLETION_AUTH;
+    else process.env.DEMO_COMPLETION_AUTH = previous;
+  }
 });

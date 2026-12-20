@@ -62,6 +62,25 @@ lokalnego dyspozytora demonstracyjnego, nie administratora ani zdalnych klientó
 ani autoryzacji użytkowników w wdrożeniu współdzielonym/produkcyjnym — tam należy
 podłączyć zaufany `authorizeCompletion`, który zwraca principal z rolą `dispatcher`.
 
+## Obsługa błędów, monitorowanie, obserwowalność i bezpieczeństwo
+
+| Obszar | Implementacja |
+|---|---|
+| Obsługa wyjątków | `src/errors.js` – hierarchia `AppError` (400/401/403/404/409/429/503), mapowanie błędów PostgreSQL; nieoczekiwane wyjątki → 500/503 z `requestId`, bez ujawniania szczegółów. Globalne `unhandledRejection`/`uncaughtException` w `index.js`, `clientError` serwera HTTP, błędy JS przeglądarki → `POST /api/client-errors` (`public/session.js`). |
+| Error Recovery | `src/resilience.js` – ponawianie z wykładniczym backoffem i circuit breaker (OpenRouteService), ponawianie połączeń z PostgreSQL (`src/database/db.js`), łagodne zamykanie procesu, nadzorca `npm run start:supervised` (restart po awarii), ponawianie GET i baner offline w przeglądarce. |
+| Logging | `src/logger.js` – logi JSON (konsola + `logs/outpost.log`), poziomy, `requestId` (nagłówek `X-Request-Id`), maskowanie haseł/tokenów/ciasteczek, zdarzenia audytowe `audit.*`, `auth.*`. |
+| Monitoring i alerty | `src/monitoring.js` – metryki żądań (p95, odsetek 5xx), kontrole zdrowia (`GET /api/health`), reguły alertów (błędy 5xx, wolne odpowiedzi, nieudane logowania, błędy JS, pamięć, awaria zależności), webhook `ALERT_WEBHOOK_URL`, format Prometheus `GET /api/metrics`. Panel **Monitoring systemu** (administrator). |
+| Użytkownicy i OAuth | `src/auth.js` – hasła scrypt, sesja w ciasteczku HttpOnly/SameSite, role admin/dispatcher/viewer (RBAC), blokada po 5 nieudanych próbach, ochrona CSRF (Origin). `src/oauth.js` – OAuth 2.0 Authorization Code + PKCE + state: GitHub (`GITHUB_CLIENT_ID/SECRET`) i lokalny dostawca demonstracyjny „OUTPOST SSO”. Panel **Użytkownicy** (administrator). |
+
+Konta demonstracyjne (tworzone przy pierwszym uruchomieniu w `data/users.json`):
+`admin@outpost.local / Admin123!`, `dyspozytor@outpost.local / Dyspozytor123!`,
+`obserwator@outpost.local / Obserwator123!`. Zmień hasła po pierwszym logowaniu.
+
+Logowanie przez GitHub: utwórz OAuth App (GitHub → Settings → Developer settings →
+OAuth Apps), ustaw *Authorization callback URL* na
+`http://127.0.0.1:3000/auth/oauth/github/callback` i wpisz `GITHUB_CLIENT_ID` oraz
+`GITHUB_CLIENT_SECRET` w `.env`.
+
 ## Konfiguracja PostgreSQL w Windows
 
 ### 1. Utwórz bazę i użytkownika

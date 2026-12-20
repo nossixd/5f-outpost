@@ -1,4 +1,5 @@
 const http = require('node:http');
+const { randomUUID } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { evaluateDelay, timestamp } = require('./delays');
@@ -6,6 +7,9 @@ const { createOrderStore, validateNewOrderDraft } = require('./orders');
 const { createFleetStore } = require('./fleet');
 const { createRouteStore } = require('./route-store');
 const { createOpenRouteService, createRouteCoordinator } = require('./routing');
+const { silentLogger } = require('./logger');
+const { toHttpError } = require('./errors');
+const { handlePlatformRequest } = require('./platform-routes');
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
@@ -13,6 +17,10 @@ const assets = {
   '/fleet.js': ['fleet.js', 'text/javascript; charset=utf-8'],
   '/fleet-map.js': ['fleet-map.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
+  '/login': ['login.html', 'text/html; charset=utf-8'],
+  '/login.js': ['login.js', 'text/javascript; charset=utf-8'],
+  '/session.js': ['session.js', 'text/javascript; charset=utf-8'],
+  '/admin.js': ['admin.js', 'text/javascript; charset=utf-8'],
   '/leaflet/leaflet.css': ['leaflet/dist/leaflet.css', 'text/css; charset=utf-8'],
   '/leaflet/leaflet.js': ['leaflet/dist/leaflet.js', 'text/javascript; charset=utf-8'],
   '/leaflet/images/marker-icon.png': ['leaflet/dist/images/marker-icon.png', 'image/png'],
@@ -57,8 +65,23 @@ function createServer({
   routeCoordinator = createRouteCoordinator({ routeStore, routingService }),
   authorizeRouteUpdate = req => isLocalRequest(req),
   authorizeOrderCreation = req => isLocalRequest(req),
+  logger = silentLogger,
+  monitor = null,
+  auth = null,
+  oauth = null,
+  oauthProvider = null,
+  allowSimulation = false,
+  breakers = [],
 } = {}) {
   if (!['demo', 'postgres'].includes(mode)) throw new Error('DATA_SOURCE: dozwolone demo lub postgres.');
+  if (auth) {
+    // Gdy włączone są konta użytkowników, o uprawnieniach decyduje rola zalogowanej osoby.
+    authorizeRouteUpdate = req => auth.can(req.user, 'operate');
+    authorizeOrderCreation = req => auth.can(req.user, 'operate');
+    authorizeCompletion = req => (auth.can(req.user, 'operate')
+      ? { role: 'dispatcher', userId: null, displayName: auth.publicUser(req.user).displayName }
+      : null);
+  }
   const authorize = authorizeCompletion
     || (mode === 'demo' || process.env.DEMO_COMPLETION_AUTH === 'true'
       ? req => isLocalRequest(req) && isLoopbackHost(req)
@@ -67,13 +90,38 @@ function createServer({
       : () => null);
   const list = getOrders || (() => store.list());
   const snapshot = async () => ({ orders: (await list()).map(order => evaluateDelay(order, 5)) });
-  return http.createServer(async (req, res) => {
-    const send = (status, data) => {
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(data));
+  const platform = { mode, logger, monitor, auth, oauth, oauthProvider, allowSimulation, breakers, isSameOriginRequest };
+  const server = http.createServer(async (req, res) => {
+    const started = process.hrtime.bigint();
+    const requestId = (typeof req.headers['x-request-id'] === 'string' && /^[\w-]{8,64}$/.test(req.headers['x-request-id']))
+      ? req.headers['x-request-id'] : randomUUID();
+    const log = logger.child({ requestId });
+    req.requestId = requestId;
+    req.log = log;
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+      const pathname = (req.url || '').split('?')[0];
+      monitor?.recordRequest({ method: req.method, path: pathname, status: res.statusCode, durationMs, expected: res.expectedUnavailable });
+      if (pathname.startsWith('/api/') || pathname.startsWith('/auth/') || res.statusCode >= 400) {
+        log[res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info']('http.request', {
+          method: req.method, path: pathname, status: res.statusCode, durationMs: Math.round(durationMs),
+          userId: req.user?.id, ip: req.socket.remoteAddress,
+        });
+      }
+    });
+    const send = (status, data, headers = {}) => {
+      if (res.headersSent) return;
+      // 503 „funkcja wymaga PostgreSQL” w trybie demo to stan oczekiwany, nie awaria – nie wlicza się do alertów.
+      res.expectedUnavailable = status === 503 && /DATA_SOURCE=postgres/.test(data?.error || '');
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+      res.end(JSON.stringify(data && status >= 400 && !data.requestId ? { ...data, requestId } : data));
     };
     try {
       const url = new URL(req.url, 'http://localhost');
+      if (await handlePlatformRequest(req, res, url, send, platform)) return;
       const routeLocationsMatch = url.pathname.match(/^\/api\/routes\/orders\/([^/]+)\/locations$/);
       const routePreviewMatch = url.pathname.match(/^\/api\/routes\/orders\/([^/]+)\/preview$/);
       const routeConfirmMatch = url.pathname.match(/^\/api\/routes\/previews\/([0-9a-f-]{36})\/confirm$/i);
@@ -277,28 +325,23 @@ function createServer({
         'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' https://tiles.openfreemap.org; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
       res.end(body);
     } catch (error) {
-  console.error('[OUTPOST] Żądanie zakończyło się błędem.');
-
-  if (error.statusCode === 409) {
-    return send(409, { error: error.message });
-  }
-
-  if ([400, 422, 502].includes(error.statusCode)) {
-    return send(error.statusCode, { error: error.message });
-  }
-
-  if ([404, 409, 429, 504].includes(error.statusCode)) {
-    return send(error.statusCode, { error: error.message });
-  }
-
-  if (error.statusCode === 503) {
-    return send(503, { error: error.message });
-  }
-
-  return send(503, {
-    error: 'Nie udało się pobrać danych. Spróbuj ponownie.'
+      const mapped = toHttpError(error, requestId);
+      log[mapped.level]('http.error', {
+        method: req.method, path: (req.url || '').split('?')[0], status: mapped.status, code: mapped.body.code,
+        // Stos wywołań tylko dla błędów nieoczekiwanych (5xx) – trafia do logu, nie do klienta.
+        ...(mapped.status >= 500 ? { error } : { msg: error.message }),
+      });
+      if (res.headersSent) { res.destroy(); return; }
+      return send(mapped.status, mapped.body, mapped.headers);
+    }
   });
-}
+  // Błędy na poziomie protokołu (np. uszkodzone nagłówki) – odpowiedź 400 zamiast zerwania procesu.
+  server.on('clientError', (error, socket) => {
+    logger.warn('http.client_error', { code: error.code, msg: error.message });
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
   });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+  return server;
 }
 module.exports = { createServer };

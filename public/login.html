@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Logowanie</title><link rel="stylesheet" href="/style.css"><script src="/login.js" defer></script></head>
+<body class="auth-body">
+<main class="auth-card">
+  <div class="brand auth-brand"><span class="brand-symbol" aria-hidden="true">◈</span><div><strong>OUTPOST</strong><small>TRANS-LOGIC</small></div></div>
+  <h1>Zaloguj się</h1>
+  <p>Panel dyspozytora transportu. Dostęp wyłącznie dla uprawnionych użytkowników.</p>
+  <p id="login-info" class="auth-info" role="status" hidden></p>
+  <p id="login-error" class="auth-error" role="alert" hidden></p>
+  <form id="login-form" class="auth-form" novalidate>
+    <label for="login-email">E-mail</label>
+    <input id="login-email" type="email" autocomplete="username" required>
+    <label for="login-password">Hasło</label>
+    <input id="login-password" type="password" autocomplete="current-password" required>
+    <button id="login-submit" type="submit">Zaloguj</button>
+  </form>
+  <div class="auth-divider"><span>lub przez OAuth 2.0</span></div>
+  <div id="oauth-providers" class="auth-providers"></div>
+  <details class="auth-hint">
+    <summary>Konta demonstracyjne</summary>
+    <ul>
+      <li><code>admin@outpost.local</code> / <code>Admin123!</code> – administrator</li>
+      <li><code>dyspozytor@outpost.local</code> / <code>Dyspozytor123!</code> – dyspozytor</li>
+      <li><code>obserwator@outpost.local</code> / <code>Obserwator123!</code> – tylko odczyt</li>
+    </ul>
+  </details>
+</main>
+</body>
+</html>

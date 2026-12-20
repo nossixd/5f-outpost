@@ -1,14 +1,15 @@
 <!doctype html>
 <html lang="pl">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/maplibre/maplibre-gl.css"><link rel="stylesheet" href="/style.css"><script src="/leaflet/leaflet.js" defer></script><script src="/orders.js" defer></script><script src="/fleet.js" defer></script><script type="module" src="/fleet-map.js"></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/maplibre/maplibre-gl.css"><link rel="stylesheet" href="/style.css"><script src="/session.js" defer></script><script src="/leaflet/leaflet.js" defer></script><script src="/orders.js" defer></script><script src="/fleet.js" defer></script><script type="module" src="/fleet-map.js"></script><script src="/app.js" defer></script><script src="/admin.js" defer></script></head>
 <body>
 <aside class="sidebar" aria-label="Panel nawigacji">
   <div class="brand"><span class="brand-symbol" aria-hidden="true">◈</span><div><strong>OUTPOST</strong><small>TRANS-LOGIC</small></div></div>
   <p class="menu-label">OBSZAR OPERACYJNY</p>
-  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="#monitoring" aria-current="page">Monitorowanie tras</a><a id="orders-tab" href="#orders">Zlecenia</a><span>Zgłoszenia</span><span>Raporty i Koszty</span><span>Ustawienia</span></nav>
-  <div class="profile"><span class="avatar" aria-hidden="true">JK</span><div><strong>Jan Kowalski</strong><small>Dyspozytor · profil demo</small></div></div>
+  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="#monitoring" aria-current="page">Monitorowanie tras</a><a id="orders-tab" href="#orders">Zlecenia</a><span>Zgłoszenia</span><span>Raporty i Koszty</span><a id="system-tab" href="#system" hidden>Monitoring systemu</a><a id="users-tab" href="#users" hidden>Użytkownicy</a></nav>
+  <div class="profile"><span id="profile-avatar" class="avatar" aria-hidden="true">··</span><div class="profile-text"><strong id="profile-name">Ładowanie…</strong><small id="profile-role"></small><div class="profile-actions"><button id="open-password" class="link-button" type="button">Zmień hasło</button><button id="logout" class="link-button" type="button">Wyloguj</button></div></div></div>
 </aside>
 <div class="workspace"><header><span>Panel dyspozytora <span class="breadcrumb-separator">›</span> <strong id="page-title">Monitorowanie tras</strong></span><button id="open-notifications" class="notifications-link" type="button" aria-haspopup="dialog">Powiadomienia <span id="notification-count">0</span></button></header><main>
+<p id="readonly-banner" class="readonly-banner" role="status" hidden>Masz rolę <strong>Obserwator</strong> – możesz przeglądać dane, ale operacje (zatwierdzanie, zmiana ETA, zakończenie transportu, dodawanie zleceń) wymagają roli Dyspozytor.</p>
 <section id="fleet-view" aria-labelledby="fleet-heading">
   <div class="fleet-heading">
     <div>
@@ -85,6 +86,69 @@
     <section aria-labelledby="orders-title"><h3 id="orders-title">Zlecenia</h3><div class="scroll"><table><thead><tr><th>Zlecenie / trasa</th><th>Planowana dostawa</th><th>ETA</th><th>Ocena / decyzja</th><th>Status transportu</th><th>Akcje</th></tr></thead><tbody id="orders"></tbody></table></div></section>
   </div>
 </details>
+
+<section id="system-view" class="admin-page" aria-labelledby="system-heading" hidden>
+  <div class="orders-heading">
+    <div><p class="eyebrow">ADMINISTRACJA</p><h1 id="system-heading">Monitoring systemu</h1><p>Zdrowie aplikacji, metryki żądań, alerty i dziennik zdarzeń (odświeżanie co 5 s)</p></div>
+    <div class="orders-heading-actions"><button id="sys-refresh" class="secondary" type="button">Odśwież</button></div>
+  </div>
+  <p id="sys-error" class="orders-error" role="alert"></p>
+  <div id="sys-stats" class="sys-stats" aria-live="polite"></div>
+  <div class="sys-grid">
+    <section aria-labelledby="sys-alerts-title"><h2 id="sys-alerts-title">Alerty</h2><div id="sys-alerts" class="sys-alerts"></div></section>
+    <section aria-labelledby="sys-deps-title"><h2 id="sys-deps-title">Zależności i odtwarzanie po awarii</h2>
+      <div class="scroll"><table><thead><tr><th>Komponent</th><th>Stan</th><th>Szczegóły</th><th>Sprawdzono</th></tr></thead><tbody id="sys-deps"></tbody></table></div>
+      <div id="sys-simulation" hidden>
+        <h3>Symulacja awarii (test obsługi błędów)</h3>
+        <div class="card-actions sys-sim-buttons">
+          <button id="sim-error" class="secondary sys-small" type="button">Wyjątek w kodzie (500)</button>
+          <button id="sim-dependency" class="secondary sys-small" type="button">Awaria bazy (503)</button>
+          <button id="sim-slow" class="secondary sys-small" type="button">Wolne żądanie (2,5 s)</button>
+          <button id="sim-unhandled" class="secondary sys-small" type="button">Nieobsłużona obietnica</button>
+          <button id="sim-client" class="secondary sys-small" type="button">Błąd JS w przeglądarce</button>
+          <button id="sim-crash" class="secondary sys-small danger" type="button">Awaria procesu (restart)</button>
+        </div>
+        <p id="sys-sim-result" class="sys-sim-result" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+  </div>
+  <section aria-labelledby="sys-routes-title"><h2 id="sys-routes-title">Najczęściej wywoływane endpointy</h2>
+    <div class="scroll"><table><thead><tr><th>Endpoint</th><th>Żądania</th><th>Błędy 5xx</th><th>Śr. czas</th><th>Maks. czas</th></tr></thead><tbody id="sys-routes"></tbody></table></div>
+  </section>
+  <section aria-labelledby="sys-logs-title">
+    <div class="sys-logs-heading"><h2 id="sys-logs-title">Dziennik zdarzeń (logi)</h2>
+      <label for="sys-log-level">Minimalny poziom <select id="sys-log-level"><option value="debug">debug</option><option value="info" selected>info</option><option value="warn">warn</option><option value="error">error</option></select></label></div>
+    <div class="scroll sys-logs-scroll"><table class="sys-logs"><thead><tr><th>Czas</th><th>Poziom</th><th>Zdarzenie</th><th>Żądanie</th><th>Szczegóły</th></tr></thead><tbody id="sys-logs"></tbody></table></div>
+  </section>
+</section>
+<section id="users-view" class="admin-page" aria-labelledby="users-heading" hidden>
+  <div class="orders-heading"><div><p class="eyebrow">ADMINISTRACJA</p><h1 id="users-heading">Użytkownicy i uprawnienia</h1><p>Konta, role (RBAC) i dostęp do systemu</p></div></div>
+  <p id="users-error" class="orders-error" role="alert"></p>
+  <p id="users-success" class="orders-success" role="status" aria-live="polite"></p>
+  <section aria-labelledby="users-list-title"><h2 id="users-list-title">Konta</h2>
+    <div class="scroll"><table><thead><tr><th>Użytkownik</th><th>Rola</th><th>Status</th><th>Logowanie</th><th>Ostatnie logowanie</th><th>Akcje</th></tr></thead><tbody id="users-table"></tbody></table></div>
+  </section>
+  <section aria-labelledby="user-create-title"><h2 id="user-create-title">Dodaj użytkownika</h2>
+    <form id="user-create-form" class="user-create-form">
+      <label for="user-email">E-mail <input id="user-email" type="email" required></label>
+      <label for="user-first">Imię <input id="user-first" type="text" maxlength="100"></label>
+      <label for="user-last">Nazwisko <input id="user-last" type="text" maxlength="100"></label>
+      <label for="user-role">Rola <select id="user-role"><option value="viewer">Obserwator</option><option value="dispatcher">Dyspozytor</option><option value="admin">Administrator</option></select></label>
+      <label for="user-password">Hasło startowe <input id="user-password" type="password" minlength="8" required autocomplete="new-password"></label>
+      <button type="submit">Dodaj użytkownika</button>
+    </form>
+    <p class="auth-hint">Uprawnienia ról: <strong>Administrator</strong> – wszystko + użytkownicy i monitoring; <strong>Dyspozytor</strong> – odczyt i operacje na zleceniach; <strong>Obserwator</strong> – tylko odczyt. Konta zakładane przez OAuth otrzymują rolę Obserwator.</p>
+  </section>
+</section>
+<dialog id="password-dialog" aria-labelledby="password-title"><h2 id="password-title">Zmień hasło</h2>
+  <form id="password-form" class="password-form">
+    <label for="password-current">Aktualne hasło</label><input id="password-current" type="password" autocomplete="current-password">
+    <label for="password-new">Nowe hasło (min. 8 znaków, litera i cyfra)</label><input id="password-new" type="password" autocomplete="new-password" required>
+    <label for="password-repeat">Powtórz nowe hasło</label><input id="password-repeat" type="password" autocomplete="new-password" required>
+    <p id="password-error" role="alert"></p>
+    <div class="card-actions"><button type="submit">Zapisz</button><button id="password-cancel" class="secondary" type="button">Anuluj</button></div>
+  </form>
+</dialog>
 <dialog id="notifications" aria-labelledby="notifications-title"><h2 id="notifications-title">Powiadomienia</h2><div id="notification-list"></div><form method="dialog"><button class="secondary">Zamknij</button></form></dialog>
 <dialog id="details" aria-labelledby="detail-title"><h2 id="detail-title">Szczegóły opóźnienia</h2><dl id="detail-content"></dl><p id="detail-error" role="alert"></p><div id="detail-actions" class="card-actions"></div><form method="dialog"><button>Zamknij</button></form></dialog>
 <dialog id="eta-dialog" aria-labelledby="eta-title"><h2 id="eta-title">Zmień czas przyjazdu</h2><p id="eta-order"></p><form id="eta-form"><label for="eta-input">Nowy przewidywany przyjazd (ETA)</label><input id="eta-input" type="datetime-local" required><p id="eta-error" role="alert"></p><div class="card-actions"><button type="submit">Zapisz czas</button><button id="eta-cancel" class="secondary" type="button">Anuluj</button></div></form></dialog>

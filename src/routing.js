@@ -1,4 +1,5 @@
 const { randomUUID } = require('node:crypto');
+const { withRetry } = require('./resilience');
 
 const ORS_ROUTING_BASE_URL = 'https://api.heigit.org/openrouteservice';
 const ORS_GEOCODER_BASE_URL = 'https://api.heigit.org/pelias/v1';
@@ -127,8 +128,21 @@ function createOpenRouteService({
   geocoderBaseUrl = ORS_GEOCODER_BASE_URL,
   timeoutMs = 12_000,
   logger = console,
+  retries = 0,
+  breaker = null,
 } = {}) {
-  async function request(url, options = {}) {
+  // Odtwarzanie po awarii: błędy przejściowe (502/504/brak połączenia) są ponawiane
+  // z wykładniczym opóźnieniem, a seria błędów otwiera wyłącznik obwodu (breaker).
+  const transient = error => [502, 504].includes(error.statusCode);
+  function request(url, options = {}) {
+    const attempt = () => withRetry(() => requestOnce(url, options), {
+      retries,
+      shouldRetry: transient,
+      onRetry: (error, attemptNo, delayMs) => logger.warn('[OUTPOST] OpenRouteService retry', JSON.stringify({ attempt: attemptNo, delayMs, status: error.statusCode })),
+    });
+    return breaker ? breaker.exec(attempt) : attempt();
+  }
+  async function requestOnce(url, options = {}) {
     if (!apiKey) throw routeError(503, 'Brak konfiguracji ORS_API_KEY.');
     if (typeof fetchImpl !== 'function') throw routeError(503, 'Brak obsługi połączeń HTTPS w Node.js.');
     const controller = new AbortController();

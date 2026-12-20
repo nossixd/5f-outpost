@@ -1,0 +1,11 @@
+Plan testowania aplikacji Outpost, gr. 5f
+
+Testy obejmą działającą część aplikacji: wyświetlanie alertów, szczegóły dostaw, zatwierdzanie i odrzucanie prognoz oraz zmianę przewidywanego czasu przyjazdu (ETA). Sprawdzimy również, czy brak danych jest poprawnie sygnalizowany.
+
+Testy jednostkowe sprawdzą obliczanie opóźnienia, próg pięciu minut, obsługę błędnych i brakujących dat oraz skutki decyzji dyspozytora. Testy integracyjne obejmą komunikację interfejsu z API i zapis zmian w magazynie demo oraz PostgreSQL. Testy akceptacyjne przejdą przez typowe czynności dyspozytora w przeglądarce: sprawdzenie alertu, zatwierdzenie opóźnienia, odrzucenie prognozy i podanie nowego ETA.
+
+Testy wydajnościowe sprawdzą czas odpowiedzi i liczbę błędów przy rosnącej liczbie użytkowników oraz zleceń. Proponowanym kryterium jest czas odpowiedzi poniżej 2 sekund dla większości żądań.
+
+Testy można wykonać na Node.js 22 lub nowszym, w przeglądarce oraz na testowej bazie PostgreSQL. Do automatyzacji można wykorzystać wbudowany moduł testowy Node.js, Playwright do scenariuszy przeglądarkowych i k6 do prób wydajnościowych.
+
+Makiety pozostałych części aplikacji nie są działającymi funkcjami, dlatego plan ich nie obejmuje. Testowanie będzie zakończone po sprawdzeniu głównych scenariuszy i zapisaniu wyników oraz ewentualnych błędów. Obecny dokument opisuje plan, nie zawiera wyników wykonanych testów.

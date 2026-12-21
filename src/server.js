@@ -5,11 +5,13 @@ const { evaluateDelay, timestamp } = require('./delays');
 const { createOrderStore, validateNewOrderDraft } = require('./orders');
 const { createFleetStore } = require('./fleet');
 const { createRouteStore } = require('./route-store');
+const { createComplaintStore, categories, statuses, validActor } = require('./complaints');
 const { createOpenRouteService, createRouteCoordinator } = require('./routing');
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/orders.js': ['orders.js', 'text/javascript; charset=utf-8'],
+  '/complaints.js': ['complaints.js', 'text/javascript; charset=utf-8'],
   '/fleet.js': ['fleet.js', 'text/javascript; charset=utf-8'],
   '/fleet-map.js': ['fleet-map.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -50,6 +52,7 @@ function createServer({
   mode = 'demo',
   getOrders,
   store = createOrderStore(mode),
+  complaintStore = createComplaintStore(mode),
   fleetStore = createFleetStore(),
   authorizeCompletion,
   routeStore = createRouteStore(),
@@ -74,6 +77,101 @@ function createServer({
     };
     try {
       const url = new URL(req.url, 'http://localhost');
+      if (url.pathname === '/api/complaints' || url.pathname.startsWith('/api/complaints/')) {
+        if (mode !== 'postgres') {
+          return send(503, { error: 'Zgłoszenia wymagają DATA_SOURCE=postgres i migracji 006.' });
+        }
+        const method = req.method;
+        const optionsRoute = url.pathname === '/api/complaints/options' && method === 'GET';
+        const listRoute = url.pathname === '/api/complaints' && method === 'GET';
+        const createRoute = url.pathname === '/api/complaints' && method === 'POST';
+        const detailMatch = url.pathname.match(/^\/api\/complaints\/([^/]+)$/);
+        const noteMatch = url.pathname.match(/^\/api\/complaints\/([^/]+)\/notes$/);
+        const statusMatch = url.pathname.match(/^\/api\/complaints\/([^/]+)\/status$/);
+        const mutation = createRoute || method === 'POST' && noteMatch || method === 'PATCH' && statusMatch;
+        if (!optionsRoute && !listRoute && !createRoute
+          && !(method === 'GET' && detailMatch)
+          && !(method === 'POST' && noteMatch)
+          && !(method === 'PATCH' && statusMatch)) {
+          return send(405, { error: 'Niedozwolona metoda lub ścieżka zgłoszenia.' });
+        }
+        if (mutation && !isSameOriginRequest(req)) {
+          return send(403, { error: 'Zmiana zgłoszenia musi pochodzić z tej aplikacji.' });
+        }
+        const principal = await authorize(req);
+        if (!principal) return send(403, { error: 'Brak uprawnienia do obsługi zgłoszeń.' });
+        validActor(principal);
+        if (optionsRoute) return send(200, await complaintStore.options(principal));
+        if (listRoute) {
+          const query = url.searchParams.get('query') || '';
+          const status = url.searchParams.get('status') || 'all';
+          const category = url.searchParams.get('category') || 'all';
+          if (query.length > 200 || /[\u0000-\u001f\u007f]/.test(query)) {
+            return send(400, { error: 'Nieprawidłowa fraza wyszukiwania.' });
+          }
+          if (status !== 'all' && !statuses.includes(status)) {
+            return send(400, { error: 'Nieprawidłowy filtr statusu.' });
+          }
+          if (category !== 'all' && !categories.includes(category)) {
+            return send(400, { error: 'Nieprawidłowy filtr kategorii.' });
+          }
+          return send(200, await complaintStore.list(
+            { query: query.toLocaleLowerCase('pl-PL'), status, category }, principal));
+        }
+        if (req.method === 'POST' || req.method === 'PATCH') {
+          if (!req.headers['content-type']?.startsWith('application/json')) {
+            return send(415, { error: 'Wymagany format JSON.' });
+          }
+          let body = '';
+          for await (const chunk of req) {
+            body += chunk;
+            if (Buffer.byteLength(body) > 16_384) return send(413, { error: 'Zbyt duże żądanie.' });
+          }
+          let command;
+          try { command = JSON.parse(body); } catch { return send(400, { error: 'Nieprawidłowy JSON.' }); }
+          if (!command || Array.isArray(command) || typeof command !== 'object') {
+            return send(400, { error: 'Nieprawidłowe dane żądania.' });
+          }
+          if (createRoute) {
+            const allowed = ['orderId', 'recipientId', 'category', 'description', 'title', 'priority'];
+            if (Object.keys(command).some(key => !allowed.includes(key))) {
+              return send(400, { error: 'Nieznane pole zgłoszenia.' });
+            }
+            const id = await complaintStore.create(command, principal);
+            return send(201, { id, complaint: await complaintStore.get(id, principal) });
+          }
+          let ticketNumber;
+          try { ticketNumber = decodeURIComponent((noteMatch || statusMatch)[1]); } catch {
+            return send(400, { error: 'Nieprawidłowy numer zgłoszenia.' });
+          }
+          if (!/^ZG-[0-9]{3,}$/.test(ticketNumber)) {
+            return send(400, { error: 'Nieprawidłowy numer zgłoszenia.' });
+          }
+          if (noteMatch) {
+            if (Object.keys(command).some(key => key !== 'text')) {
+              return send(400, { error: 'Nieznane pole notatki.' });
+            }
+            await complaintStore.addNote(ticketNumber, command.text, principal);
+          } else {
+            if (Object.keys(command).some(key => !['status', 'summary'].includes(key))) {
+              return send(400, { error: 'Nieznane pole zmiany statusu.' });
+            }
+            await complaintStore.updateStatus(ticketNumber, command.status, command.summary, principal);
+          }
+          const complaint = await complaintStore.get(ticketNumber, principal);
+          return complaint ? send(200, { complaint }) : send(404, { error: 'Nie znaleziono zgłoszenia.' });
+        }
+        let ticketNumber;
+        try { ticketNumber = decodeURIComponent(detailMatch[1]); } catch {
+          return send(400, { error: 'Nieprawidłowy numer zgłoszenia.' });
+        }
+        if (!/^ZG-[0-9]{3,}$/.test(ticketNumber)) {
+          return send(400, { error: 'Nieprawidłowy numer zgłoszenia.' });
+        }
+        const complaint = await complaintStore.get(ticketNumber, principal);
+        if (!complaint) return send(404, { error: 'Nie znaleziono zgłoszenia.' });
+        return send(200, { complaint });
+      }
       const routeLocationsMatch = url.pathname.match(/^\/api\/routes\/orders\/([^/]+)\/locations$/);
       const routePreviewMatch = url.pathname.match(/^\/api\/routes\/orders\/([^/]+)\/preview$/);
       const routeConfirmMatch = url.pathname.match(/^\/api\/routes\/previews\/([0-9a-f-]{36})\/confirm$/i);
@@ -283,7 +381,7 @@ function createServer({
     return send(409, { error: error.message });
   }
 
-  if ([400, 422, 502].includes(error.statusCode)) {
+  if ([400, 403, 422, 502].includes(error.statusCode)) {
     return send(error.statusCode, { error: error.message });
   }
 

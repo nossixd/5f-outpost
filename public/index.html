@@ -1,11 +1,11 @@
 <!doctype html>
 <html lang="pl">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/maplibre/maplibre-gl.css"><link rel="stylesheet" href="/style.css"><script src="/leaflet/leaflet.js" defer></script><script src="/orders.js" defer></script><script src="/fleet.js" defer></script><script type="module" src="/fleet-map.js"></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OUTPOST · Monitorowanie tras</title><link rel="stylesheet" href="/leaflet/leaflet.css"><link rel="stylesheet" href="/maplibre/maplibre-gl.css"><link rel="stylesheet" href="/style.css"><script src="/leaflet/leaflet.js" defer></script><script src="/orders.js" defer></script><script src="/complaints.js" defer></script><script src="/fleet.js" defer></script><script type="module" src="/fleet-map.js"></script><script src="/app.js" defer></script></head>
 <body>
 <aside class="sidebar" aria-label="Panel nawigacji">
   <div class="brand"><span class="brand-symbol" aria-hidden="true">◈</span><div><strong>OUTPOST</strong><small>TRANS-LOGIC</small></div></div>
   <p class="menu-label">OBSZAR OPERACYJNY</p>
-  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="#monitoring" aria-current="page">Monitorowanie tras</a><a id="orders-tab" href="#orders">Zlecenia</a><span>Zgłoszenia</span><span>Raporty i Koszty</span><span>Ustawienia</span></nav>
+  <nav aria-label="Obszar operacyjny"><a id="delays-tab" class="active" href="#monitoring" aria-current="page">Monitorowanie tras</a><a id="orders-tab" href="#orders">Zlecenia</a><a id="complaints-tab" href="#complaints">Zgłoszenia</a><span>Raporty i Koszty</span><span>Ustawienia</span></nav>
   <div class="profile"><span class="avatar" aria-hidden="true">JK</span><div><strong>Jan Kowalski</strong><small>Dyspozytor · profil demo</small></div></div>
 </aside>
 <div class="workspace"><header><span>Panel dyspozytora <span class="breadcrumb-separator">›</span> <strong id="page-title">Monitorowanie tras</strong></span><button id="open-notifications" class="notifications-link" type="button" aria-haspopup="dialog">Powiadomienia <span id="notification-count">0</span></button></header><main>
@@ -76,6 +76,33 @@
     </table>
   </div>
 </section>
+<section id="complaints-view" class="complaints-page" aria-labelledby="complaints-heading" hidden>
+  <div class="orders-heading">
+    <div><p class="eyebrow">OBSZAR OPERACYJNY</p><h1 id="complaints-heading">Zgłoszenia</h1><p>Rejestruj zgłoszenia odbiorców i śledź ich obsługę.</p></div>
+    <div class="orders-heading-actions"><button id="complaints-refresh" class="secondary" type="button">Odśwież</button><button id="complaint-add" type="button">+ Nowe zgłoszenie</button></div>
+  </div>
+  <p id="complaints-error" class="orders-error" role="alert"></p>
+  <p id="complaints-success" class="orders-success" role="status" aria-live="polite"></p>
+  <p id="complaints-source-note" class="orders-source-note" role="status" hidden></p>
+  <div class="orders-stats complaints-stats" aria-label="Liczba zgłoszeń według statusu">
+    <article class="orders-stat"><span>Wszystkie</span><strong id="complaint-count-all">—</strong></article>
+    <article class="orders-stat"><span>Nowe</span><strong id="complaint-count-new">—</strong></article>
+    <article class="orders-stat"><span>W trakcie obsługi</span><strong id="complaint-count-progress">—</strong></article>
+    <article class="orders-stat"><span>Zamknięte</span><strong id="complaint-count-closed">—</strong></article>
+  </div>
+  <div class="orders-controls complaints-controls">
+    <label for="complaints-search">Szukaj</label><input id="complaints-search" type="search" placeholder="Numer zgłoszenia lub zlecenia" autocomplete="off">
+    <label for="complaints-status-filter">Status</label><select id="complaints-status-filter"><option value="all">Wszystkie statusy</option><option value="new">Nowe</option><option value="in_progress">W trakcie obsługi</option><option value="closed">Zamknięte</option></select>
+    <label for="complaints-category-filter">Kategoria</label><select id="complaints-category-filter"><option value="all">Wszystkie kategorie</option></select>
+    <span id="complaints-result-count" class="orders-result-count" aria-live="polite"></span>
+  </div>
+  <div class="scroll orders-table-scroll">
+    <table class="orders-table complaints-table">
+      <thead><tr><th>Numer zgłoszenia</th><th>Zlecenie</th><th>Odbiorca</th><th>Kategoria</th><th>Status</th><th>Data utworzenia</th><th>Akcje</th></tr></thead>
+      <tbody id="complaints-table-body" aria-live="polite"></tbody>
+    </table>
+  </div>
+</section>
 <details id="delays-view" class="fleet-operations">
   <summary>Opóźnienia i zarządzanie zleceniami</summary>
   <div class="fleet-operations-content">
@@ -132,4 +159,35 @@
   </form>
 </dialog>
 <dialog id="order-details-dialog" aria-labelledby="order-details-title"><h2 id="order-details-title">Szczegóły zlecenia</h2><dl id="order-detail-fields" class="order-detail-fields"></dl><h3 class="order-history-heading">Historia statusów</h3><ol id="order-status-history" class="order-status-history"></ol><p id="order-detail-error" class="orders-error" role="alert"></p><div id="order-detail-actions" class="card-actions"></div><form method="dialog"><button class="secondary">Zamknij</button></form></dialog>
+<dialog id="complaint-create-dialog" class="complaint-dialog" aria-labelledby="complaint-create-title">
+  <div class="order-create-dialog-heading"><div><p class="eyebrow">REJESTRACJA ZGŁOSZENIA</p><h2 id="complaint-create-title">Nowe zgłoszenie</h2></div><button id="complaint-create-close" class="secondary" type="button" aria-label="Zamknij formularz">×</button></div>
+  <p class="order-create-note">Numer zostanie nadany przez PostgreSQL. Odbiorca jest pobierany z wybranego zlecenia.</p>
+  <p id="complaint-create-error" class="orders-error" role="alert"></p>
+  <form id="complaint-create-form" class="complaint-form" novalidate>
+    <label for="complaint-order">Zlecenie transportowe <select id="complaint-order" required><option value="">Ładowanie zleceń…</option></select></label>
+    <label for="complaint-recipient">Odbiorca <input id="complaint-recipient" type="text" value="Wybierz zlecenie transportowe, aby sprawdzić odbiorcę." readonly aria-live="polite"></label>
+    <input id="complaint-recipient-id" type="hidden">
+    <div class="complaint-form-grid">
+      <label for="complaint-category">Kategoria <select id="complaint-category" required><option value="">Wybierz kategorię</option></select></label>
+      <label for="complaint-priority">Priorytet (opcjonalnie) <select id="complaint-priority"><option value="">Bez priorytetu</option><option value="low">Niski</option><option value="normal">Normalny</option><option value="high">Wysoki</option><option value="urgent">Pilny</option></select></label>
+    </div>
+    <label for="complaint-title">Tytuł (opcjonalnie) <input id="complaint-title" maxlength="200"></label>
+    <label for="complaint-description">Opis problemu <textarea id="complaint-description" maxlength="4000" rows="5" required></textarea></label>
+    <div class="card-actions"><button id="complaint-create-submit" type="submit">Zapisz zgłoszenie</button><button id="complaint-create-cancel" class="secondary" type="button">Anuluj</button></div>
+  </form>
+</dialog>
+<dialog id="complaint-details-dialog" class="complaint-dialog" aria-labelledby="complaint-details-title">
+  <div class="order-create-dialog-heading"><div><p class="eyebrow">SZCZEGÓŁY I HISTORIA</p><h2 id="complaint-details-title">Zgłoszenie</h2></div><button id="complaint-details-close" class="secondary" type="button" aria-label="Zamknij szczegóły">×</button></div>
+  <p id="complaint-detail-error" class="orders-error" role="alert"></p>
+  <dl id="complaint-detail-fields" class="complaint-detail-fields"></dl>
+  <button id="complaint-order-link" class="secondary complaint-order-link" type="button">Otwórz szczegóły zlecenia</button>
+  <h3 class="order-history-heading">Historia zgłoszenia</h3>
+  <ol id="complaint-history" class="complaint-history"></ol>
+  <form id="complaint-note-form" class="complaint-note-form">
+    <label for="complaint-note">Notatka o podjętym działaniu <textarea id="complaint-note" maxlength="4000" rows="3" required></textarea></label>
+    <button id="complaint-note-submit" type="submit">Dodaj notatkę</button>
+  </form>
+  <div id="complaint-status-actions" class="card-actions complaint-status-actions"></div>
+  <form method="dialog"><button class="secondary">Zamknij</button></form>
+</dialog>
 </main></div></body></html>

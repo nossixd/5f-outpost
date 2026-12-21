@@ -655,6 +655,8 @@ function showRouteInMonitoring(orderId) {
   document.title = 'OUTPOST · Monitorowanie tras';
   orderById('orders-tab').classList.remove('active');
   orderById('orders-tab').removeAttribute('aria-current');
+  orderById('complaints-tab').classList.remove('active');
+  orderById('complaints-tab').removeAttribute('aria-current');
   orderById('delays-tab').classList.add('active');
   orderById('delays-tab').setAttribute('aria-current', 'page');
   if (window.location.hash !== '#monitoring') window.location.hash = '#monitoring';
@@ -664,22 +666,31 @@ function showRouteInMonitoring(orderId) {
 
 function showView(view) {
   const ordersView = view === 'orders';
+  const complaintsView = view === 'complaints';
   orderById('orders-view').hidden = !ordersView;
-  orderById('fleet-view').hidden = ordersView;
-  orderById('delays-view').hidden = ordersView;
-  orderById('page-title').textContent = ordersView ? 'Zlecenia' : 'Monitorowanie tras';
-  document.title = `OUTPOST · ${ordersView ? 'Zlecenia' : 'Monitorowanie tras'}`;
+  orderById('complaints-view').hidden = !complaintsView;
+  orderById('fleet-view').hidden = ordersView || complaintsView;
+  orderById('delays-view').hidden = ordersView || complaintsView;
+  const title = ordersView ? 'Zlecenia' : complaintsView ? 'Zgłoszenia' : 'Monitorowanie tras';
+  orderById('page-title').textContent = title;
+  document.title = `OUTPOST · ${title}`;
   orderById('orders-tab').classList.toggle('active', ordersView);
-  orderById('delays-tab').classList.toggle('active', !ordersView);
+  orderById('complaints-tab').classList.toggle('active', complaintsView);
+  orderById('delays-tab').classList.toggle('active', !ordersView && !complaintsView);
+  if (ordersView) orderById('orders-tab').setAttribute('aria-current', 'page');
+  else orderById('orders-tab').removeAttribute('aria-current');
+  if (complaintsView) orderById('complaints-tab').setAttribute('aria-current', 'page');
+  else orderById('complaints-tab').removeAttribute('aria-current');
   if (ordersView) {
-    orderById('orders-tab').setAttribute('aria-current', 'page');
     orderById('delays-tab').removeAttribute('aria-current');
     if (!ordersLoaded) loadOrders();
-  } else {
+  } else if (complaintsView) {
+    orderById('delays-tab').removeAttribute('aria-current');
+  } else if (!complaintsView) {
     orderById('delays-tab').setAttribute('aria-current', 'page');
-    orderById('orders-tab').removeAttribute('aria-current');
     document.dispatchEvent(new CustomEvent('outpost-fleet-view-visible'));
   }
+  if (complaintsView) document.dispatchEvent(new CustomEvent('outpost-complaints-view-visible'));
 }
 
 function bindOrderNavigation() {
@@ -693,11 +704,21 @@ function bindOrderNavigation() {
     if (window.location.hash !== '#monitoring') window.location.hash = '#monitoring';
     showView('monitoring');
   });
-  window.addEventListener('hashchange', () => showView(window.location.hash === '#orders' ? 'orders' : 'monitoring'));
+  orderById('complaints-tab').addEventListener('click', event => {
+    event.preventDefault();
+    if (window.location.hash !== '#complaints') window.location.hash = '#complaints';
+    showView('complaints');
+  });
+  window.addEventListener('hashchange', () => {
+    const view = window.location.hash === '#orders' ? 'orders'
+      : window.location.hash === '#complaints' ? 'complaints' : 'monitoring';
+    showView(view);
+  });
   orderById('orders-search').addEventListener('input', renderOrders);
   orderById('orders-status-filter').addEventListener('change', renderOrders);
   orderById('orders-refresh').addEventListener('click', loadOrders);
   if (window.location.hash === '#orders') showView('orders');
+  else if (window.location.hash === '#complaints') showView('complaints');
 }
 
 bindOrderNavigation();
@@ -705,4 +726,10 @@ bindOrderCreation();
 document.addEventListener('outpost-order-completed', () => {
   if (ordersLoaded) loadOrders();
   if (orderById('order-create-dialog').open) loadCreationOptions();
+});
+document.addEventListener('outpost-open-order-details', event => {
+  if (!event.detail?.orderId) return;
+  if (window.location.hash !== '#orders') window.location.hash = '#orders';
+  showView('orders');
+  openOrderDetails(event.detail.orderId);
 });

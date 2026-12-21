@@ -82,6 +82,41 @@ transportu znajduje się w `transportStatus`. Dodatkowe pole `order` w odpowiedz
 zakończenia udostępnia `status` wykonania i `delayStatus` dla oceny ETA.
 Rozdzielenie zachowuje kompatybilność dotychczasowego kontraktu alertów.
 
+## FR-03: rejestracja i obsługa zgłoszeń
+
+Migracja `src/database/migrations/006-complaints.sql` rozszerza ERD `report`
+bez zmiany migracji 005. Kategoria wykorzystuje `report.report_type`, opis
+`report.description`, a powiązanie ze zleceniem `report.order_id`. Rozszerzenie
+dodaje numer `ticket_number`, odbiorcę, tytuł, priorytet oraz dane zamknięcia.
+Numer `ZG-...` pochodzi z sekwencji PostgreSQL i ma unikalny indeks, dlatego
+pozostaje unikalny również przy równoczesnych zapisach. `report_event` przechowuje
+utworzenie, zmiany statusu, notatki i zamknięcie wraz z czasem oraz tożsamością
+autora. Odbiorca jest pobierany z `client` przypisanego do wskazanego zlecenia;
+serwer odrzuca odbiorcę powiązanego z innym zleceniem.
+
+Statusy aplikacyjne to `new`, `in_progress` i `closed` (odpowiednio „Nowe”,
+„W trakcie obsługi” i „Zamknięte”). Zmiana statusu i wpis historii, utworzenie
+zgłoszenia i zdarzenia początkowego oraz zapis notatki i jej zdarzenia są
+transakcyjne. Zamykanie wymaga niepustego podsumowania i może nastąpić wyłącznie
+z `in_progress`. Historia jest pobierana z PostgreSQL chronologicznie.
+
+API: `GET /api/complaints` (filtry `query`, `status`, `category`),
+`GET /api/complaints/options`, `POST /api/complaints`,
+`GET /api/complaints/:ticketNumber`,
+`POST /api/complaints/:ticketNumber/notes` i
+`PATCH /api/complaints/:ticketNumber/status`. Odczyt i zapis wymagają
+autoryzowanego principalu o roli `dispatcher` lub `customer_service`.
+W trybie PostgreSQL wdrożenie musi dostarczyć zaufany `authorizeCompletion`
+z rolą i rzeczywistą tożsamością; principal może podać `companyId` albo
+numeryczny `userId`, z którego firma jest odczytywana z `app_user`;
+jawny `DEMO_COMPLETION_AUTH=true` udostępnia wyłącznie lokalny, oznaczony
+„Dyspozytor demonstracyjny”. Brak uwierzytelnionej tożsamości oznacza odmowę,
+nie fikcyjnego autora.
+
+Widok zakładki pobiera tylko istniejące rekordy i nie generuje danych ani
+automatycznych zdarzeń. Migracje pozostają ręczne, zgodnie z konwencją projektu;
+przed użyciem należy wykonać 006 na właściwej bazie PostgreSQL.
+
 ## Widok deweloperski: struktura
 
 Moduły: przeglądarka (`public/`), serwer HTTP (`src/server.js`), logika oceny
